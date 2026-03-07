@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import io
+import json
 import tarfile
 from pathlib import Path
 
@@ -10,9 +12,9 @@ import respx
 from fastapi.testclient import TestClient
 
 from analyst_mcp.api import create_app
-from analyst_mcp.bulk_ingest import ArxivBulkIngester
+from analyst_mcp.bulk_ingest import ArxivArchiveEntry, ArxivBulkIngester
 from analyst_mcp.config import Settings
-from analyst_mcp.models import DownloadResult, PaperRecord
+from analyst_mcp.models import ChunkRecord, DownloadResult, PaperRecord, RagResponse
 from analyst_mcp.providers import extract_tar_member
 from analyst_mcp.services import AnalystService, LiteLLMService, RagIndexService
 from analyst_mcp.vector_index import EmbeddingService, LocalChunkIndex
@@ -217,6 +219,42 @@ async def test_rag_indexes_s3_backed_download(tmp_path: Path, monkeypatch: pytes
 
 
 @pytest.mark.asyncio
+async def test_rag_strips_nul_bytes_before_indexing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANALYST_MCP_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("ANALYST_MCP_STORAGE_ROOT", str(tmp_path / "articles"))
+    monkeypatch.setenv("ANALYST_MCP_INDEX_ROOT", str(tmp_path / "indexes"))
+    monkeypatch.setenv("ANALYST_MCP_RAW_ROOT", str(tmp_path / "raw"))
+    settings = Settings()
+    chunk_index = LocalChunkIndex(settings)
+    rag = RagIndexService(
+        settings,
+        repository=None,
+        llm=LiteLLMService(settings),
+        embedder=EmbeddingService(settings),
+        chunk_index=chunk_index,
+        object_store=FakeS3ObjectStore("analyst-mcp"),
+    )
+
+    artifact_path = tmp_path / "articles" / "openalex" / "Wnul" / "Wnul.bin"
+    artifact_path.parent.mkdir(parents=True, exist_ok=True)
+    artifact_path.write_bytes(b"abc\x00def ghi")
+
+    result = await rag.index_download(
+        DownloadResult(
+            canonical_id="paper:nul",
+            provider="openalex",
+            path=str(artifact_path),
+            bytes_written=11,
+        )
+    )
+
+    assert result.extracted_text_path is not None
+    chunks = await chunk_index.read_chunks()
+    assert len(chunks) == 1
+    assert "\x00" not in chunks[0].text
+
+
+@pytest.mark.asyncio
 async def test_arxiv_bulk_extraction_uses_object_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ANALYST_MCP_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("ANALYST_MCP_STORAGE_ROOT", str(tmp_path / "articles"))
@@ -240,6 +278,33 @@ async def test_arxiv_bulk_extraction_uses_object_store(tmp_path: Path, monkeypat
     assert object_store.objects["arxiv/2401.01234/2401.01234v1.pdf"] == b"bulk archive member"
 
 
+@pytest.mark.asyncio
+async def test_arxiv_bootstrap_inventory_serializes_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANALYST_MCP_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("ANALYST_MCP_STORAGE_ROOT", str(tmp_path / "articles"))
+    monkeypatch.setenv("ANALYST_MCP_INDEX_ROOT", str(tmp_path / "indexes"))
+    monkeypatch.setenv("ANALYST_MCP_RAW_ROOT", str(tmp_path / "raw"))
+    settings = Settings()
+    object_store = FakeS3ObjectStore("analyst-mcp")
+    ingester = ArxivBulkIngester(settings, object_store)
+    ingester._fetch_manifest = lambda kind: asyncio.sleep(0, result=[  # type: ignore[method-assign]
+        ArxivArchiveEntry(
+            filename="src/arXiv_src_001.tar",
+            first_item="2401.00001",
+            last_item="2401.99999",
+            size=123,
+            yymm="2401",
+            timestamp="2026-03-07T00:00:00Z",
+        )
+    ])
+
+    result = await ingester.bootstrap_inventory("src")
+
+    assert result == {"provider": "arxiv", "kind": "src", "archives_indexed": 1}
+    payload = json.loads((tmp_path / "raw" / "bulk_checkpoints.json").read_text())
+    assert payload["manifests"]["arxiv_src"][0]["filename"] == "src/arXiv_src_001.tar"
+
+
 def test_api_key_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ANALYST_MCP_API_KEY", "secret")
     monkeypatch.setenv("ANALYST_MCP_DATA_DIR", str(tmp_path))
@@ -250,3 +315,165 @@ def test_api_key_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     client = TestClient(app)
     assert client.get("/health").status_code == 200
     assert client.post("/mcp", json={}).status_code == 401
+
+
+def test_ui_lists_stored_papers_with_api_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANALYST_MCP_API_KEY", "secret")
+    monkeypatch.setenv("ANALYST_MCP_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("ANALYST_MCP_STORAGE_ROOT", str(tmp_path / "articles"))
+    monkeypatch.setenv("ANALYST_MCP_INDEX_ROOT", str(tmp_path / "indexes"))
+    monkeypatch.setenv("ANALYST_MCP_RAW_ROOT", str(tmp_path / "raw"))
+    app = create_app()
+
+    with TestClient(app) as client:
+        asyncio.run(
+            app.state.service.repository.save_paper(
+                PaperRecord(
+                    canonical_id="paper:ui",
+                    provider="arxiv",
+                    source_id="2401.00001",
+                    title="UI Test Paper",
+                    abstract="Visualization and retrieval workflow.",
+                )
+            )
+        )
+
+        assert client.get("/ui").status_code == 200
+        assert client.get("/ui/api/papers").status_code == 401
+
+        response = client.get("/ui/api/papers", headers={"x-api-key": "secret"})
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["count"] == 1
+    assert payload["papers"][0]["title"] == "UI Test Paper"
+
+
+def test_ui_paper_detail_and_artifact_stream(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANALYST_MCP_API_KEY", "secret")
+    monkeypatch.setenv("ANALYST_MCP_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("ANALYST_MCP_STORAGE_ROOT", str(tmp_path / "articles"))
+    monkeypatch.setenv("ANALYST_MCP_INDEX_ROOT", str(tmp_path / "indexes"))
+    monkeypatch.setenv("ANALYST_MCP_RAW_ROOT", str(tmp_path / "raw"))
+    app = create_app()
+
+    with TestClient(app) as client:
+        asyncio.run(
+            app.state.service.repository.save_paper(
+                PaperRecord(
+                    canonical_id="paper:artifact",
+                    provider="openalex",
+                    source_id="W42",
+                    title="Artifact Ready Paper",
+                    abstract="Stored pdf and extracted text.",
+                )
+            )
+        )
+        artifact_dir = tmp_path / "articles" / "openalex" / "W42"
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        (artifact_dir / "W42.pdf").write_bytes(b"%PDF-1.4 test pdf")
+        (artifact_dir / "W42.txt").write_text("stored extracted text")
+
+        detail = client.get("/ui/api/papers/paper:artifact", headers={"x-api-key": "secret"})
+        pdf = client.get("/ui/api/papers/paper:artifact/artifact?suffix=.pdf&api_key=secret")
+        text = client.get("/ui/api/papers/paper:artifact/artifact?suffix=.txt&api_key=secret")
+
+    assert detail.status_code == 200
+    payload = detail.json()
+    assert payload["artifacts"][0]["view_url"].startswith("/ui/api/papers/paper:artifact/artifact")
+    assert pdf.status_code == 200
+    assert pdf.headers["content-type"].startswith("application/pdf")
+    assert pdf.content == b"%PDF-1.4 test pdf"
+    assert text.text == "stored extracted text"
+
+
+def test_ui_chat_exposes_supporting_papers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANALYST_MCP_API_KEY", "secret")
+    monkeypatch.setenv("ANALYST_MCP_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("ANALYST_MCP_STORAGE_ROOT", str(tmp_path / "articles"))
+    monkeypatch.setenv("ANALYST_MCP_INDEX_ROOT", str(tmp_path / "indexes"))
+    monkeypatch.setenv("ANALYST_MCP_RAW_ROOT", str(tmp_path / "raw"))
+    app = create_app()
+
+    async def fake_rag_query(question: str, collections: list[str] | None = None, limit: int = 6) -> RagResponse:
+        return RagResponse(
+            answer=f"Answer for: {question}",
+            current_date="2026-03-07",
+            supporting_chunks=[
+                ChunkRecord(
+                    chunk_id="paper:chat:0",
+                    canonical_id="paper:chat",
+                    text="Grounding passage",
+                    score=0.91,
+                    metadata={},
+                )
+            ],
+        )
+
+    with TestClient(app) as client:
+        asyncio.run(
+            app.state.service.repository.save_paper(
+                PaperRecord(
+                    canonical_id="paper:chat",
+                    provider="arxiv",
+                    source_id="2401.00002",
+                    title="Chat Source Paper",
+                    abstract="Used as a citation in the chat response.",
+                )
+            )
+        )
+        monkeypatch.setattr(app.state.service, "rag_query", fake_rag_query)
+
+        response = client.post(
+            "/ui/api/chat",
+            headers={"x-api-key": "secret"},
+            json={"question": "What is indexed?"},
+        )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["answer"] == "Answer for: What is indexed?"
+    assert payload["source_papers"][0]["title"] == "Chat Source Paper"
+
+
+@pytest.mark.asyncio
+async def test_llm_answer_raises_when_completion_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANALYST_MCP_LITELLM_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("ANALYST_MCP_LITELLM_CHAT_MODEL", "bedrock/fake")
+    settings = Settings()
+    llm = LiteLLMService(settings)
+
+    async def explode(*args, **kwargs):
+        raise RuntimeError("upstream unavailable")
+
+    monkeypatch.setattr("analyst_mcp.services.acompletion", explode)
+
+    with pytest.raises(RuntimeError, match="upstream unavailable"):
+        await llm.answer(
+            "What is this?",
+            [ChunkRecord(chunk_id="c1", canonical_id="paper:x", text="grounded passage", score=0.9, metadata={})],
+            "2026-03-07",
+        )
+
+
+def test_ui_chat_returns_actual_error_detail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANALYST_MCP_API_KEY", "secret")
+    monkeypatch.setenv("ANALYST_MCP_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("ANALYST_MCP_STORAGE_ROOT", str(tmp_path / "articles"))
+    monkeypatch.setenv("ANALYST_MCP_INDEX_ROOT", str(tmp_path / "indexes"))
+    monkeypatch.setenv("ANALYST_MCP_RAW_ROOT", str(tmp_path / "raw"))
+    app = create_app()
+
+    async def fake_rag_query(question: str, collections: list[str] | None = None, limit: int = 6) -> RagResponse:
+        raise RuntimeError("upstream model failed")
+
+    with TestClient(app) as client:
+        monkeypatch.setattr(app.state.service, "rag_query", fake_rag_query)
+        response = client.post(
+            "/ui/api/chat",
+            headers={"x-api-key": "secret"},
+            json={"question": "What is indexed?"},
+        )
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == "upstream model failed"

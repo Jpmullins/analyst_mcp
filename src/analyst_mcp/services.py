@@ -5,6 +5,7 @@ import io
 import hashlib
 import json
 import math
+import mimetypes
 import shutil
 from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
@@ -15,6 +16,7 @@ from uuid import uuid4
 
 import aioboto3
 import httpx
+from botocore.exceptions import ClientError
 from litellm import acompletion, aembedding
 from neo4j import AsyncGraphDatabase
 from pypdf import PdfReader
@@ -45,6 +47,35 @@ ARTIFACT_SUFFIXES = {
     ".doc",
 }
 
+TEXT_ARTIFACT_SUFFIXES = {
+    ".txt",
+    ".text",
+    ".md",
+    ".tex",
+    ".xml",
+    ".json",
+    ".csv",
+    ".tsv",
+}
+
+DISCOVERABLE_ARTIFACT_SUFFIXES = (
+    ".pdf",
+    ".txt",
+    ".md",
+    ".tex",
+    ".xml",
+    ".json",
+    ".csv",
+    ".tsv",
+    ".zip",
+    ".gz",
+    ".tgz",
+    ".tar",
+    ".docx",
+    ".doc",
+    ".bin",
+)
+
 
 class LocalObjectStore:
     def __init__(self, root: Path) -> None:
@@ -63,30 +94,51 @@ class LocalObjectStore:
     async def read_text(self, relative_path: str) -> str:
         return (self.root / relative_path).read_text()
 
+    async def exists(self, relative_path: str) -> bool:
+        return (self.root / relative_path).exists()
+
+    def uri_for(self, relative_path: str) -> str:
+        return str(self.root / relative_path)
+
 
 class S3ObjectStore:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
 
+    def _session(self) -> aioboto3.Session:
+        kwargs: dict[str, str] = {"region_name": self.settings.aws_region}
+        if self.settings.aws_access_key_id:
+            kwargs["aws_access_key_id"] = self.settings.aws_access_key_id
+        if self.settings.aws_secret_access_key:
+            kwargs["aws_secret_access_key"] = self.settings.aws_secret_access_key.get_secret_value()
+        return aioboto3.Session(**kwargs)
+
     async def put_bytes(self, relative_path: str, content: bytes) -> str:
-        session = aioboto3.Session(
-            aws_access_key_id=self.settings.aws_access_key_id,
-            aws_secret_access_key=self.settings.aws_secret_access_key.get_secret_value() if self.settings.aws_secret_access_key else None,
-            region_name=self.settings.aws_region,
-        )
+        session = self._session()
         async with session.client("s3", endpoint_url=self.settings.minio_endpoint or None) as client:
             await client.put_object(Bucket=self.settings.s3_bucket, Key=relative_path, Body=content)
         return f"s3://{self.settings.s3_bucket}/{relative_path}"
 
     async def read_bytes(self, relative_path: str) -> bytes:
-        session = aioboto3.Session(
-            aws_access_key_id=self.settings.aws_access_key_id,
-            aws_secret_access_key=self.settings.aws_secret_access_key.get_secret_value() if self.settings.aws_secret_access_key else None,
-            region_name=self.settings.aws_region,
-        )
+        session = self._session()
         async with session.client("s3", endpoint_url=self.settings.minio_endpoint or None) as client:
             response = await client.get_object(Bucket=self.settings.s3_bucket, Key=relative_path)
             return await response["Body"].read()
+
+    async def exists(self, relative_path: str) -> bool:
+        session = self._session()
+        async with session.client("s3", endpoint_url=self.settings.minio_endpoint or None) as client:
+            try:
+                await client.head_object(Bucket=self.settings.s3_bucket, Key=relative_path)
+            except ClientError as exc:
+                code = exc.response.get("Error", {}).get("Code")
+                if code in {"404", "NoSuchKey", "NotFound"}:
+                    return False
+                raise
+        return True
+
+    def uri_for(self, relative_path: str) -> str:
+        return f"s3://{self.settings.s3_bucket}/{relative_path}"
 
 
 class GraphStore:
@@ -333,10 +385,7 @@ class LiteLLMService:
 
     async def answer(self, question: str, chunks: Sequence[ChunkRecord], current_date: str) -> str:
         if not self.settings.litellm_chat_model or not self.settings.litellm_base_url:
-            if not chunks:
-                return f"No indexed passages matched the query as of {current_date}."
-            excerpt = "\n\n".join(chunk.text[:500] for chunk in chunks[:3])
-            return f"Current date: {current_date}.\n\nBest matching passages:\n{excerpt}"
+            raise RuntimeError("LiteLLM chat model is not configured.")
         content = "\n\n".join(f"Chunk {idx + 1}: {chunk.text}" for idx, chunk in enumerate(chunks[:8]))
         response = await acompletion(
             model=self.settings.litellm_chat_model,
@@ -450,6 +499,63 @@ class DownloadService:
         suffix = Path(urlparse(target_url).path).suffix.lower()
         return suffix in ARTIFACT_SUFFIXES
 
+    async def available_artifacts(self, paper: PaperRecord) -> list[dict[str, str]]:
+        artifacts: list[dict[str, str]] = []
+        for suffix in DISCOVERABLE_ARTIFACT_SUFFIXES:
+            relative_path = self._artifact_relative_path(paper, suffix)
+            if not await self.object_store.exists(relative_path):
+                continue
+            artifacts.append(
+                {
+                    "kind": self._artifact_kind(suffix),
+                    "suffix": suffix,
+                    "relative_path": relative_path,
+                    "path": self.object_store.uri_for(relative_path),
+                    "mime_type": self._artifact_mime_type(suffix),
+                    "label": self._artifact_label(suffix),
+                }
+            )
+        return artifacts
+
+    async def read_artifact(self, paper: PaperRecord, kind: str = "any", suffix: str | None = None) -> tuple[dict[str, str], bytes]:
+        artifacts = await self.available_artifacts(paper)
+        if suffix:
+            selected = next((artifact for artifact in artifacts if artifact["suffix"] == suffix), None)
+        elif kind == "any":
+            selected = artifacts[0] if artifacts else None
+        else:
+            selected = next((artifact for artifact in artifacts if artifact["kind"] == kind), None)
+        if selected is None:
+            raise FileNotFoundError(f"No stored artifact for {paper.canonical_id}")
+        return selected, await self.object_store.read_bytes(selected["relative_path"])
+
+    def _artifact_relative_path(self, paper: PaperRecord, suffix: str) -> str:
+        return f"{paper.provider}/{paper.source_id}/{paper.source_id}{suffix}"
+
+    def _artifact_kind(self, suffix: str) -> str:
+        if suffix == ".pdf":
+            return "pdf"
+        if suffix in TEXT_ARTIFACT_SUFFIXES:
+            return "text"
+        return "binary"
+
+    def _artifact_label(self, suffix: str) -> str:
+        if suffix == ".pdf":
+            return "PDF"
+        if suffix == ".txt":
+            return "Extracted text"
+        if suffix in TEXT_ARTIFACT_SUFFIXES:
+            return suffix[1:].upper()
+        return suffix[1:].upper() or "BIN"
+
+    def _artifact_mime_type(self, suffix: str) -> str:
+        mime_type, _ = mimetypes.guess_type(f"artifact{suffix}")
+        if mime_type:
+            return mime_type
+        if suffix in TEXT_ARTIFACT_SUFFIXES:
+            return "text/plain; charset=utf-8"
+        return "application/octet-stream"
+
 
 class RagIndexService:
     def __init__(
@@ -473,12 +579,15 @@ class RagIndexService:
 
     def extract_text_from_bytes(self, content: bytes, suffix: str) -> str:
         if suffix.lower() != ".pdf":
-            return content.decode("utf-8", errors="ignore")
+            return self._sanitize_text(content.decode("utf-8", errors="ignore"))
         try:
             reader = PdfReader(io.BytesIO(content))
-            return "\n".join(page.extract_text() or "" for page in reader.pages)
+            return self._sanitize_text("\n".join(page.extract_text() or "" for page in reader.pages))
         except (PdfReadError, PdfStreamError):
-            return content.decode("utf-8", errors="ignore")
+            return self._sanitize_text(content.decode("utf-8", errors="ignore"))
+
+    def _sanitize_text(self, text: str) -> str:
+        return text.replace("\x00", "")
 
     def chunk_text(self, canonical_id: str, text: str) -> list[ChunkRecord]:
         tokens = text.split()
@@ -781,6 +890,9 @@ class AnalystService:
 
     async def rag_query(self, question: str, collections: Sequence[str] | None = None, limit: int = 6) -> RagResponse:
         return await self.rag.query(question, collections=collections, limit=limit)
+
+    async def list_papers(self, query: str | None = None, provider: str | None = None, limit: int = 20) -> list[PaperRecord]:
+        return await self.repository.list_papers(query=query, provider=provider, limit=limit)
 
     async def bootstrap_openalex(self, max_files: int | None = None, updated_since: str | None = None) -> dict[str, Any]:
         return await self.openalex_bulk.bootstrap(max_files=max_files, updated_since=updated_since)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -45,6 +46,26 @@ class LocalPaperStore:
 
     async def all_papers(self) -> list[PaperRecord]:
         return [PaperRecord.model_validate(payload) for payload in self._load_manifest().values()]
+
+    async def list_papers(self, query: str | None = None, provider: str | None = None, limit: int = 20) -> list[PaperRecord]:
+        papers = await self.all_papers()
+        if provider:
+            papers = [paper for paper in papers if paper.provider == provider]
+        if query:
+            needle = query.lower()
+            papers = [
+                paper
+                for paper in papers
+                if needle in paper.title.lower()
+                or needle in (paper.abstract or "").lower()
+                or needle in paper.source_id.lower()
+                or needle in (paper.doi or "").lower()
+            ]
+        papers.sort(
+            key=lambda paper: paper.published_at or paper.updated_at or datetime.min.replace(tzinfo=UTC),
+            reverse=True,
+        )
+        return papers[:limit]
 
     def _load_manifest(self) -> dict[str, Any]:
         return json.loads(self.path.read_text() or "{}")
@@ -158,6 +179,26 @@ class PostgresPaperStore:
     async def all_papers(self) -> list[PaperRecord]:
         async with await self._connect() as conn:
             cursor = await conn.execute("SELECT * FROM papers")
+            rows = await cursor.fetchall()
+        return [self._row_to_paper(row) for row in rows]
+
+    async def list_papers(self, query: str | None = None, provider: str | None = None, limit: int = 20) -> list[PaperRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if provider:
+            clauses.append("provider = %s")
+            params.append(provider)
+        if query:
+            clauses.append("(title ILIKE %s OR abstract ILIKE %s OR source_id ILIKE %s OR doi ILIKE %s)")
+            pattern = f"%{query}%"
+            params.extend([pattern, pattern, pattern, pattern])
+        statement = "SELECT * FROM papers"
+        if clauses:
+            statement += " WHERE " + " AND ".join(clauses)
+        statement += " ORDER BY COALESCE(published_at, updated_at, updated_row_at) DESC NULLS LAST LIMIT %s"
+        params.append(limit)
+        async with await self._connect() as conn:
+            cursor = await conn.execute(statement, tuple(params))
             rows = await cursor.fetchall()
         return [self._row_to_paper(row) for row in rows]
 

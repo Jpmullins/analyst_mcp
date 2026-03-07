@@ -5,6 +5,7 @@ import json
 import tarfile
 import tempfile
 import xml.etree.ElementTree as ET
+from dataclasses import asdict
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -153,14 +154,14 @@ class ArxivBulkIngester:
         entries = await self._fetch_manifest(kind)
         if max_archives is not None:
             entries = entries[:max_archives]
-        self.checkpoints.store_manifest(f"arxiv_{kind}", [entry.__dict__ for entry in entries])
+        self.checkpoints.store_manifest(f"arxiv_{kind}", [asdict(entry) for entry in entries])
         return {"provider": "arxiv", "kind": kind, "archives_indexed": len(entries)}
 
     async def fetch_members(self, identifiers: Sequence[str], kind: str) -> list[str]:
         manifest = self.checkpoints.get_manifest(f"arxiv_{kind}")
         if not manifest:
             entries = await self._fetch_manifest(kind)
-            manifest = [entry.__dict__ for entry in entries]
+            manifest = [asdict(entry) for entry in entries]
             self.checkpoints.store_manifest(f"arxiv_{kind}", manifest)
         saved: list[str] = []
         for identifier in identifiers:

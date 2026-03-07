@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import Iterable, Sequence
 
+import httpx
 import psycopg
 from pgvector import Vector
 from pgvector.psycopg import register_vector_async
@@ -25,6 +26,19 @@ class EmbeddingService:
         self.settings = settings
 
     async def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
+        if self.settings.litellm_embedding_model and self.settings.litellm_base_url:
+            headers = {"Content-Type": "application/json"}
+            if self.settings.litellm_api_key:
+                headers["Authorization"] = f"Bearer {self.settings.litellm_api_key.get_secret_value()}"
+            async with httpx.AsyncClient(timeout=httpx.Timeout(self.settings.request_timeout_seconds)) as client:
+                response = await client.post(
+                    f"{self.settings.litellm_base_url.rstrip('/')}/embeddings",
+                    headers=headers,
+                    json={"model": self.settings.litellm_embedding_model, "input": list(texts)},
+                )
+                response.raise_for_status()
+                payload = response.json()
+            return [item["embedding"] for item in payload["data"]]
         return [self._hash_embedding(text) for text in texts]
 
     def _hash_embedding(self, text: str) -> list[float]:
