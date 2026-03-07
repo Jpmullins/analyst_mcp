@@ -1,0 +1,167 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+from pathlib import Path
+from typing import Iterable, Sequence
+
+import psycopg
+from pgvector import Vector
+from pgvector.psycopg import register_vector_async
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+from .config import Settings
+from .models import ChunkRecord
+
+TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+
+
+class EmbeddingService:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+
+    async def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
+        return [self._hash_embedding(text) for text in texts]
+
+    def _hash_embedding(self, text: str) -> list[float]:
+        dimensions = self.settings.embedding_dimensions
+        values = [0.0] * dimensions
+        for token in TOKEN_RE.findall(text.lower()):
+            digest = hashlib.sha256(token.encode("utf-8")).digest()
+            index = int.from_bytes(digest[:4], "big") % dimensions
+            sign = 1.0 if digest[4] % 2 == 0 else -1.0
+            weight = 1.0 + math.log1p(len(token))
+            values[index] += sign * weight
+        norm = math.sqrt(sum(value * value for value in values)) or 1.0
+        return [value / norm for value in values]
+
+
+class LocalChunkIndex:
+    def __init__(self, settings: Settings) -> None:
+        self.path = settings.index_root / "chunks.jsonl"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.path.exists():
+            self.path.write_text("")
+
+    async def initialize(self) -> None:
+        return None
+
+    async def replace_chunks(self, canonical_id: str, chunks: Sequence[ChunkRecord], embeddings: Sequence[Sequence[float]]) -> None:
+        retained = [record for record in await self.read_chunks() if record.canonical_id != canonical_id]
+        payload = []
+        for chunk, embedding in zip(chunks, embeddings, strict=True):
+            data = chunk.model_dump(mode="json")
+            data["metadata"] = {**chunk.metadata, "embedding": list(embedding)}
+            payload.append(ChunkRecord.model_validate(data))
+        with self.path.open("w") as handle:
+            for record in [*retained, *payload]:
+                handle.write(record.model_dump_json())
+                handle.write("\n")
+
+    async def search(self, query_embedding: Sequence[float], limit: int) -> list[ChunkRecord]:
+        matches: list[ChunkRecord] = []
+        for chunk in await self.read_chunks():
+            embedding = chunk.metadata.get("embedding")
+            if not embedding:
+                continue
+            score = sum(float(a) * float(b) for a, b in zip(query_embedding, embedding, strict=False))
+            matches.append(chunk.model_copy(update={"score": score}))
+        matches.sort(key=lambda item: item.score, reverse=True)
+        return matches[:limit]
+
+    async def read_chunks(self) -> list[ChunkRecord]:
+        rows: list[ChunkRecord] = []
+        for line in self.path.read_text().splitlines():
+            if line.strip():
+                rows.append(ChunkRecord.model_validate_json(line))
+        return rows
+
+
+class PostgresVectorIndex:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.table_name = "article_chunks"
+
+    async def initialize(self) -> None:
+        async with await self._connect(register_vector=False) as conn:
+            await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            await register_vector_async(conn)
+            await conn.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS {self.table_name} (
+                    chunk_id TEXT PRIMARY KEY,
+                    canonical_id TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    metadata JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+                    embedding vector({self.settings.embedding_dimensions}) NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                """
+            )
+            await conn.execute(
+                f"CREATE INDEX IF NOT EXISTS {self.table_name}_canonical_id_idx ON {self.table_name} (canonical_id)"
+            )
+            await conn.execute(
+                f"CREATE INDEX IF NOT EXISTS {self.table_name}_embedding_idx ON {self.table_name} USING hnsw (embedding vector_cosine_ops)"
+            )
+
+    async def replace_chunks(self, canonical_id: str, chunks: Sequence[ChunkRecord], embeddings: Sequence[Sequence[float]]) -> None:
+        async with await self._connect() as conn:
+            await conn.execute(f"DELETE FROM {self.table_name} WHERE canonical_id = %s", (canonical_id,))
+            if not chunks:
+                return
+            rows = [
+                (
+                    chunk.chunk_id,
+                    chunk.canonical_id,
+                    chunk.text,
+                    Jsonb(chunk.metadata),
+                    Vector(list(embedding)),
+                )
+                for chunk, embedding in zip(chunks, embeddings, strict=True)
+            ]
+            async with conn.cursor() as cursor:
+                await cursor.executemany(
+                    f"""
+                    INSERT INTO {self.table_name} (chunk_id, canonical_id, text, metadata, embedding)
+                    VALUES (%s, %s, %s, %s, %s)
+                    ON CONFLICT (chunk_id) DO UPDATE
+                    SET canonical_id = EXCLUDED.canonical_id,
+                        text = EXCLUDED.text,
+                        metadata = EXCLUDED.metadata,
+                        embedding = EXCLUDED.embedding
+                    """,
+                    rows,
+                )
+
+    async def search(self, query_embedding: Sequence[float], limit: int) -> list[ChunkRecord]:
+        async with await self._connect() as conn:
+            cursor = await conn.execute(
+                f"""
+                SELECT chunk_id, canonical_id, text, metadata, 1 - (embedding <=> %s) AS score
+                FROM {self.table_name}
+                ORDER BY embedding <=> %s
+                LIMIT %s
+                """,
+                (Vector(list(query_embedding)), Vector(list(query_embedding)), limit),
+            )
+            rows = await cursor.fetchall()
+        return [
+            ChunkRecord(
+                chunk_id=row["chunk_id"],
+                canonical_id=row["canonical_id"],
+                text=row["text"],
+                metadata=row["metadata"] or {},
+                score=float(row["score"]),
+            )
+            for row in rows
+        ]
+
+    async def _connect(self, register_vector: bool = True) -> psycopg.AsyncConnection:
+        conn = await psycopg.AsyncConnection.connect(self.settings.postgres_dsn, autocommit=True, row_factory=dict_row)
+        if register_vector:
+            await register_vector_async(conn)
+        return conn

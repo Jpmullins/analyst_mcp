@@ -1,0 +1,589 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import math
+import shutil
+from collections import Counter, defaultdict
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Iterable, Sequence
+from uuid import uuid4
+
+import aioboto3
+import httpx
+from litellm import acompletion, aembedding
+from neo4j import AsyncGraphDatabase
+from pypdf import PdfReader
+from pypdf.errors import PdfReadError, PdfStreamError
+
+from .bulk_ingest import ArxivBulkIngester, OpenAlexBulkIngester
+from .config import Settings
+from .models import CapacityEstimate, ChunkRecord, DownloadResult, GraphEdge, GraphLookupResponse, GraphNode, IngestStatus, JobRecord, PaperRecord, RagResponse, Recommendation, RecommendationResponse, SearchResponse
+from .paper_store import LocalPaperStore, PostgresPaperStore
+from .providers import ArxivProvider, OpenAlexProvider, ProviderRegistry, SemanticScholarProvider
+from .vector_index import EmbeddingService, LocalChunkIndex, PostgresVectorIndex
+
+
+class LocalObjectStore:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    async def put_bytes(self, relative_path: str, content: bytes) -> Path:
+        path = self.root / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        return path
+
+    async def read_text(self, relative_path: str) -> str:
+        return (self.root / relative_path).read_text()
+
+
+class S3ObjectStore:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+
+    async def put_bytes(self, relative_path: str, content: bytes) -> str:
+        session = aioboto3.Session(
+            aws_access_key_id=self.settings.aws_access_key_id,
+            aws_secret_access_key=self.settings.aws_secret_access_key.get_secret_value() if self.settings.aws_secret_access_key else None,
+            region_name=self.settings.aws_region,
+        )
+        async with session.client("s3", endpoint_url=self.settings.minio_endpoint or None) as client:
+            await client.put_object(Bucket=self.settings.s3_bucket, Key=relative_path, Body=content)
+        return f"s3://{self.settings.s3_bucket}/{relative_path}"
+
+
+class GraphStore:
+    async def upsert_paper(self, paper: PaperRecord) -> None:
+        raise NotImplementedError
+
+    async def add_related(self, paper: PaperRecord) -> None:
+        raise NotImplementedError
+
+    async def neighborhood(self, seed_ids: Sequence[str], limit: int = 25) -> GraphLookupResponse:
+        raise NotImplementedError
+
+    async def recommendation_candidates(self, seed_ids: Sequence[str], limit: int = 25) -> list[Recommendation]:
+        raise NotImplementedError
+
+    async def add_citation_edges(self, paper: PaperRecord, target_source_ids: Sequence[str], provider: str = "openalex") -> None:
+        raise NotImplementedError
+
+
+class InMemoryGraphStore(GraphStore):
+    def __init__(self) -> None:
+        self.nodes: dict[str, PaperRecord] = {}
+        self.edges: dict[str, set[tuple[str, str]]] = defaultdict(set)
+
+    async def upsert_paper(self, paper: PaperRecord) -> None:
+        self.nodes[paper.canonical_id] = paper
+
+    async def add_related(self, paper: PaperRecord) -> None:
+        for topic in paper.topics[:10]:
+            topic_id = f"topic:{topic.lower().replace(' ', '_')}"
+            self.edges[paper.canonical_id].add((topic_id, "HAS_TOPIC"))
+            self.edges[topic_id].add((paper.canonical_id, "TOPIC_OF"))
+
+    async def neighborhood(self, seed_ids: Sequence[str], limit: int = 25) -> GraphLookupResponse:
+        nodes: dict[str, GraphNode] = {}
+        edges: list[GraphEdge] = []
+        for seed in seed_ids:
+            paper = self.nodes.get(seed)
+            if paper:
+                nodes[paper.canonical_id] = GraphNode(node_id=paper.canonical_id, label=paper.title, kind="paper", properties={"provider": paper.provider})
+            for target, relation in list(self.edges.get(seed, set()))[:limit]:
+                if target.startswith("topic:"):
+                    nodes[target] = GraphNode(node_id=target, label=target.split(":", 1)[1].replace("_", " "), kind="topic")
+                elif target in self.nodes:
+                    neighbor = self.nodes[target]
+                    nodes[target] = GraphNode(node_id=neighbor.canonical_id, label=neighbor.title, kind="paper")
+                elif ":" in target:
+                    nodes[target] = GraphNode(node_id=target, label=target.split(":", 1)[1], kind="paper")
+                edges.append(GraphEdge(source=seed, target=target, relation=relation))
+        return GraphLookupResponse(seed_ids=list(seed_ids), nodes=list(nodes.values()), edges=edges)
+
+    async def recommendation_candidates(self, seed_ids: Sequence[str], limit: int = 25) -> list[Recommendation]:
+        scores: Counter[str] = Counter()
+        reasons: dict[str, set[str]] = defaultdict(set)
+        seed_topics: set[str] = set()
+        for seed in seed_ids:
+            paper = self.nodes.get(seed)
+            if paper:
+                seed_topics.update(topic.lower() for topic in paper.topics)
+        for paper in self.nodes.values():
+            if paper.canonical_id in seed_ids:
+                continue
+            overlap = seed_topics.intersection(topic.lower() for topic in paper.topics)
+            if overlap:
+                scores[paper.canonical_id] += len(overlap)
+                reasons[paper.canonical_id].add(f"topic overlap: {', '.join(sorted(overlap)[:3])}")
+            if paper.citation_count:
+                scores[paper.canonical_id] += min(5, math.log10(max(1, paper.citation_count)))
+                reasons[paper.canonical_id].add("citation signal")
+        recommendations = [
+            Recommendation(
+                canonical_id=paper_id,
+                title=self.nodes[paper_id].title,
+                score=float(score),
+                reasons=sorted(reasons[paper_id]),
+                provider=self.nodes[paper_id].provider,
+            )
+            for paper_id, score in scores.most_common(limit)
+        ]
+        return recommendations
+
+    async def add_citation_edges(self, paper: PaperRecord, target_source_ids: Sequence[str], provider: str = "openalex") -> None:
+        for target_source_id in target_source_ids:
+            target = f"{provider}:{target_source_id}"
+            self.edges[paper.canonical_id].add((target, "CITES"))
+            self.edges[target].add((paper.canonical_id, "CITED_BY"))
+
+
+class Neo4jGraphStore(GraphStore):
+    def __init__(self, settings: Settings) -> None:
+        self.driver = AsyncGraphDatabase.driver(
+            settings.neo4j_uri,
+            auth=(settings.neo4j_user, settings.neo4j_password.get_secret_value() if settings.neo4j_password else ""),
+        )
+
+    async def upsert_paper(self, paper: PaperRecord) -> None:
+        query = """
+        MERGE (p:Paper {provider: $provider, source_id: $source_id})
+        SET p.title = $title,
+            p.canonical_id = $canonical_id,
+            p.provider = $provider,
+            p.source_id = $source_id,
+            p.abstract = $abstract,
+            p.doi = $doi,
+            p.url = $url,
+            p.pdf_url = $pdf_url,
+            p.venue = $venue,
+            p.citation_count = $citation_count,
+            p.reference_count = $reference_count,
+            p.published_at = $published_at,
+            p.updated_at = $updated_at,
+            p.topics = $topics
+        """
+        async with self.driver.session() as session:
+            await session.run(
+                query,
+                canonical_id=paper.canonical_id,
+                title=paper.title,
+                provider=paper.provider,
+                source_id=paper.source_id,
+                abstract=paper.abstract,
+                doi=paper.doi,
+                url=paper.url,
+                pdf_url=paper.pdf_url,
+                venue=paper.venue,
+                citation_count=paper.citation_count,
+                reference_count=paper.reference_count,
+                published_at=paper.published_at.isoformat() if paper.published_at else None,
+                updated_at=paper.updated_at.isoformat() if paper.updated_at else None,
+                topics=paper.topics,
+            )
+
+    async def add_related(self, paper: PaperRecord) -> None:
+        query = """
+        MATCH (p:Paper {provider: $provider, source_id: $source_id})
+        UNWIND $topics AS topic
+        MERGE (t:Topic {name: topic})
+        MERGE (p)-[:HAS_TOPIC]->(t)
+        WITH p
+        UNWIND $authors AS author
+        MERGE (a:Author {name: author})
+        MERGE (a)-[:AUTHORED]->(p)
+        """
+        async with self.driver.session() as session:
+            await session.run(
+                query,
+                provider=paper.provider,
+                source_id=paper.source_id,
+                topics=paper.topics[:32],
+                authors=[author.name for author in paper.authors if author.name],
+            )
+
+    async def neighborhood(self, seed_ids: Sequence[str], limit: int = 25) -> GraphLookupResponse:
+        query = """
+        MATCH (p:Paper)
+        WHERE p.canonical_id IN $seed_ids OR p.source_id IN $seed_ids
+        OPTIONAL MATCH (p)-[r]-(n)
+        RETURN p, r, n
+        LIMIT $limit
+        """
+        nodes: dict[str, GraphNode] = {}
+        edges: list[GraphEdge] = []
+        async with self.driver.session() as session:
+            result = await session.run(query, seed_ids=list(seed_ids), limit=limit)
+            async for record in result:
+                source = record["p"]
+                neighbor = record["n"]
+                relation = record["r"]
+                source_id = source["canonical_id"]
+                nodes[source_id] = GraphNode(node_id=source_id, label=source.get("title", source_id), kind="paper")
+                if neighbor is not None:
+                    labels = {label.lower() for label in neighbor.labels}
+                    if "paper" in labels:
+                        target_id = neighbor.get("canonical_id") or f"{neighbor.get('provider', 'paper')}:{neighbor.get('source_id', 'unknown')}"
+                        nodes[target_id] = GraphNode(node_id=target_id, label=neighbor.get("title", target_id), kind="paper")
+                    elif "author" in labels:
+                        target_id = f"author:{neighbor['name']}"
+                        nodes[target_id] = GraphNode(node_id=target_id, label=neighbor["name"], kind="author")
+                    else:
+                        target_id = f"topic:{neighbor['name']}"
+                        nodes[target_id] = GraphNode(node_id=target_id, label=neighbor["name"], kind="topic")
+                    edges.append(GraphEdge(source=source_id, target=target_id, relation=relation.type))
+        return GraphLookupResponse(seed_ids=list(seed_ids), nodes=list(nodes.values()), edges=edges)
+
+    async def recommendation_candidates(self, seed_ids: Sequence[str], limit: int = 25) -> list[Recommendation]:
+        query = """
+        MATCH (seed:Paper)-[:HAS_TOPIC]->(t:Topic)<-[:HAS_TOPIC]-(candidate:Paper)
+        WHERE seed.canonical_id IN $seed_ids AND NOT candidate.canonical_id IN $seed_ids
+        RETURN candidate.canonical_id AS id,
+               candidate.title AS title,
+               candidate.provider AS provider,
+               count(t) AS overlap,
+               coalesce(candidate.citation_count, 0) AS citation_count
+        ORDER BY overlap DESC, citation_count DESC
+        LIMIT $limit
+        """
+        recommendations: list[Recommendation] = []
+        async with self.driver.session() as session:
+            result = await session.run(query, seed_ids=list(seed_ids), limit=limit)
+            async for record in result:
+                recommendations.append(
+                    Recommendation(
+                        canonical_id=record["id"],
+                        title=record["title"],
+                        score=float(record["overlap"] + min(5, math.log10(max(1, record["citation_count"] or 1)))),
+                        reasons=["topic overlap", "citation signal"],
+                        provider=record["provider"],
+                    )
+                )
+        return recommendations
+
+    async def add_citation_edges(self, paper: PaperRecord, target_source_ids: Sequence[str], provider: str = "openalex") -> None:
+        query = """
+        MATCH (source:Paper {provider: $source_provider, source_id: $source_id})
+        UNWIND $targets AS target_id
+        MERGE (target:Paper {provider: $target_provider, source_id: target_id})
+        ON CREATE SET target.title = target_id, target.canonical_id = $target_provider + ':' + target_id
+        MERGE (source)-[:CITES]->(target)
+        """
+        async with self.driver.session() as session:
+            await session.run(
+                query,
+                source_provider=paper.provider,
+                source_id=paper.source_id,
+                target_provider=provider,
+                targets=list(target_source_ids),
+            )
+
+
+class LiteLLMService:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+
+    async def embed_texts(self, texts: Sequence[str]) -> list[list[float]] | None:
+        if not self.settings.litellm_embedding_model or not self.settings.litellm_base_url:
+            return None
+        response = await aembedding(
+            model=self.settings.litellm_embedding_model,
+            input=list(texts),
+            base_url=self.settings.litellm_base_url,
+            api_key=self.settings.litellm_api_key.get_secret_value() if self.settings.litellm_api_key else None,
+        )
+        return [item["embedding"] for item in response["data"]]
+
+    async def answer(self, question: str, chunks: Sequence[ChunkRecord], current_date: str) -> str:
+        if not self.settings.litellm_chat_model or not self.settings.litellm_base_url:
+            if not chunks:
+                return f"No indexed passages matched the query as of {current_date}."
+            excerpt = "\n\n".join(chunk.text[:500] for chunk in chunks[:3])
+            return f"Current date: {current_date}.\n\nBest matching passages:\n{excerpt}"
+        content = "\n\n".join(f"Chunk {idx + 1}: {chunk.text}" for idx, chunk in enumerate(chunks[:8]))
+        response = await acompletion(
+            model=self.settings.litellm_chat_model,
+            base_url=self.settings.litellm_base_url,
+            api_key=self.settings.litellm_api_key.get_secret_value() if self.settings.litellm_api_key else None,
+            messages=[
+                {"role": "system", "content": f"You are a research analyst. Ground answers in the supplied corpus. Current date: {current_date}."},
+                {"role": "user", "content": f"Question: {question}\n\nContext:\n{content}"},
+            ],
+        )
+        return response["choices"][0]["message"]["content"]
+
+
+class ArticleRepository:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.settings.ensure_directories()
+        self.manifest_path = self.settings.index_root / "papers.json"
+        if not self.manifest_path.exists():
+            self.manifest_path.write_text("{}")
+
+    def save_paper(self, paper: PaperRecord) -> None:
+        manifest = self._load_manifest()
+        manifest[paper.canonical_id] = paper.model_dump(mode="json")
+        self.manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True))
+
+    def get_paper(self, canonical_id: str) -> PaperRecord | None:
+        manifest = self._load_manifest()
+        payload = manifest.get(canonical_id)
+        return PaperRecord.model_validate(payload) if payload else None
+
+    def all_papers(self) -> list[PaperRecord]:
+        return [PaperRecord.model_validate(payload) for payload in self._load_manifest().values()]
+
+    def _load_manifest(self) -> dict[str, Any]:
+        return json.loads(self.manifest_path.read_text() or "{}")
+
+
+class DownloadService:
+    def __init__(self, settings: Settings, client: httpx.AsyncClient) -> None:
+        self.settings = settings
+        self.client = client
+        backend = settings.storage_backend.lower()
+        self.object_store = LocalObjectStore(settings.storage_root) if backend == "local" else S3ObjectStore(settings)
+
+    async def download_paper(self, paper: PaperRecord, preferred_formats: Sequence[str]) -> DownloadResult:
+        urls = [paper.pdf_url] if "pdf" in preferred_formats and paper.pdf_url else []
+        urls.extend(url for url in paper.source_urls if url and url not in urls)
+        if not urls:
+            raise ValueError(f"No downloadable artifacts for {paper.canonical_id}")
+        target_url = urls[0]
+        response = await self.client.get(target_url, headers={"User-Agent": self.settings.user_agent()})
+        response.raise_for_status()
+        content_type = response.headers.get("content-type", "")
+        suffix = ".pdf" if content_type.startswith("application/pdf") else Path(target_url).suffix or ".bin"
+        relative_path = f"{paper.provider}/{paper.source_id}/{paper.source_id}{suffix}"
+        stored = await self.object_store.put_bytes(relative_path, response.content)
+        return DownloadResult(
+            canonical_id=paper.canonical_id,
+            provider=paper.provider,
+            path=str(stored),
+            mime_type=response.headers.get("content-type"),
+            bytes_written=len(response.content),
+        )
+
+
+class RagIndexService:
+    def __init__(self, settings: Settings, repository: ArticleRepository, llm: LiteLLMService, embedder: EmbeddingService, chunk_index: LocalChunkIndex | PostgresVectorIndex) -> None:
+        self.settings = settings
+        self.repository = repository
+        self.llm = llm
+        self.embedder = embedder
+        self.chunk_index = chunk_index
+
+    async def initialize(self) -> None:
+        await self.chunk_index.initialize()
+
+    def extract_text(self, file_path: Path) -> str:
+        if file_path.suffix.lower() != ".pdf":
+            return file_path.read_text(errors="ignore")
+        try:
+            reader = PdfReader(str(file_path))
+            return "\n".join(page.extract_text() or "" for page in reader.pages)
+        except (PdfReadError, PdfStreamError):
+            return file_path.read_text(errors="ignore")
+
+    def chunk_text(self, canonical_id: str, text: str) -> list[ChunkRecord]:
+        tokens = text.split()
+        chunks: list[ChunkRecord] = []
+        step = max(1, self.settings.chunk_size - self.settings.chunk_overlap)
+        for idx in range(0, len(tokens), step):
+            piece = tokens[idx: idx + self.settings.chunk_size]
+            if not piece:
+                continue
+            chunk_text = " ".join(piece)
+            chunks.append(
+                ChunkRecord(
+                    chunk_id=f"{canonical_id}:{len(chunks)}",
+                    canonical_id=canonical_id,
+                    text=chunk_text,
+                    score=0.0,
+                    metadata={"start_token": idx},
+                )
+            )
+        return chunks
+
+    async def index_download(self, result: DownloadResult) -> DownloadResult:
+        file_path = Path(result.path)
+        if str(result.path).startswith("s3://"):
+            return result
+        text = self.extract_text(file_path)
+        extracted_path = file_path.with_suffix(".txt")
+        extracted_path.write_text(text)
+        chunks = self.chunk_text(result.canonical_id, text)
+        embeddings = await self.embedder.embed_texts([chunk.text for chunk in chunks])
+        await self.chunk_index.replace_chunks(result.canonical_id, chunks, embeddings)
+        result.extracted_text_path = str(extracted_path)
+        return result
+
+    async def query(self, question: str, collections: Sequence[str] | None = None, limit: int = 6) -> RagResponse:
+        query_embedding = (await self.embedder.embed_texts([question]))[0]
+        matches = await self.chunk_index.search(query_embedding, limit)
+        current_date = datetime.now(self.settings.tzinfo).date().isoformat()
+        answer = await self.llm.answer(question, matches[:limit], current_date)
+        return RagResponse(answer=answer, supporting_chunks=matches[:limit], current_date=current_date)
+
+
+class RecommendationService:
+    def __init__(self, graph_store: GraphStore, repository: ArticleRepository) -> None:
+        self.graph_store = graph_store
+        self.repository = repository
+
+    async def recommend(self, query_or_ids: Sequence[str], limit: int = 10) -> RecommendationResponse:
+        seed_ids = [value for value in query_or_ids if value.startswith("paper:")]
+        if not seed_ids:
+            for paper in await self.repository.all_papers():
+                if any(term.lower() in paper.title.lower() for term in query_or_ids):
+                    seed_ids.append(paper.canonical_id)
+        recommendations = await self.graph_store.recommendation_candidates(seed_ids, limit=limit)
+        return RecommendationResponse(recommendations=recommendations, strategy="graph-plus-citation")
+
+
+class IngestionService:
+    def __init__(self, settings: Settings, providers: ProviderRegistry, graph_store: GraphStore, repository: ArticleRepository) -> None:
+        self.settings = settings
+        self.providers = providers
+        self.graph_store = graph_store
+        self.repository = repository
+        self._jobs: dict[str, JobRecord] = {}
+        self._status: dict[str, IngestStatus] = {provider: IngestStatus(provider=provider, status="idle") for provider in providers.provider_names()}
+
+    def capacity_estimate(self, projected_bytes: int, projected_memory_gb: int) -> CapacityEstimate:
+        usage = shutil.disk_usage(self.settings.data_dir)
+        required_bytes = math.ceil(projected_bytes * self.settings.bootstrap_disk_multiplier)
+        allowed = usage.free >= required_bytes and projected_memory_gb >= self.settings.bootstrap_memory_floor_gb
+        detail = (
+            f"free={usage.free} required={required_bytes} projected_memory_gb={projected_memory_gb} "
+            f"floor={self.settings.bootstrap_memory_floor_gb}"
+        )
+        return CapacityEstimate(
+            projected_bytes=projected_bytes,
+            free_bytes=usage.free,
+            required_bytes=required_bytes,
+            projected_memory_gb=projected_memory_gb,
+            allowed=allowed,
+            detail=detail,
+        )
+
+    async def sync_provider(self, provider_name: str, mode: str = "daily") -> JobRecord:
+        job = JobRecord(job_id=str(uuid4()), provider=provider_name, mode=mode)
+        self._jobs[job.job_id] = job
+        self._status[provider_name] = IngestStatus(provider=provider_name, status="running", last_run_at=datetime.now(UTC))
+        try:
+            papers = await self.providers.search_all(query="machine learning", limit=5, sources=[provider_name])
+            for paper in papers:
+                await self.repository.save_paper(paper)
+                await self.graph_store.upsert_paper(paper)
+                await self.graph_store.add_related(paper)
+            job.status = "completed"
+            self._status[provider_name] = IngestStatus(
+                provider=provider_name,
+                status="completed",
+                last_run_at=datetime.now(UTC),
+                items_processed=len(papers),
+                detail=f"synced {len(papers)} records",
+            )
+        except Exception as exc:
+            job.status = "failed"
+            job.detail = str(exc)
+            self._status[provider_name] = IngestStatus(provider=provider_name, status="failed", last_run_at=datetime.now(UTC), detail=str(exc))
+            raise
+        return job
+
+    async def sync_many(self, sources: Sequence[str]) -> list[JobRecord]:
+        return await asyncio.gather(*(self.sync_provider(source) for source in sources))
+
+    def status(self, provider_name: str) -> IngestStatus:
+        return self._status.get(provider_name, IngestStatus(provider=provider_name, status="idle"))
+
+    def job(self, job_id: str) -> JobRecord | None:
+        return self._jobs.get(job_id)
+
+
+class AnalystService:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.settings.ensure_directories()
+        self.client = httpx.AsyncClient(timeout=httpx.Timeout(settings.request_timeout_seconds), follow_redirects=True)
+        self.repository = PostgresPaperStore(settings) if settings.postgres_dsn else LocalPaperStore(settings)
+        self.graph_store: GraphStore
+        if settings.neo4j_uri and settings.neo4j_password:
+            self.graph_store = Neo4jGraphStore(settings)
+        else:
+            self.graph_store = InMemoryGraphStore()
+        providers = [ArxivProvider(settings, self.client), OpenAlexProvider(settings, self.client), SemanticScholarProvider(settings, self.client)]
+        self.providers = ProviderRegistry(providers)
+        self.downloads = DownloadService(settings, self.client)
+        self.llm = LiteLLMService(settings)
+        self.embedder = EmbeddingService(settings)
+        self.chunk_index = PostgresVectorIndex(settings) if settings.postgres_dsn else LocalChunkIndex(settings)
+        self.rag = RagIndexService(settings, self.repository, self.llm, self.embedder, self.chunk_index)
+        self.recommendations = RecommendationService(self.graph_store, self.repository)
+        self.ingestion = IngestionService(settings, self.providers, self.graph_store, self.repository)
+        self.openalex_bulk = OpenAlexBulkIngester(settings, self.client, providers[1], self.repository, self.graph_store)
+        self.arxiv_bulk = ArxivBulkIngester(settings, settings.storage_root)
+
+    async def initialize(self) -> None:
+        await self.repository.initialize()
+        await self.rag.initialize()
+
+    async def close(self) -> None:
+        await self.client.aclose()
+        driver = getattr(self.graph_store, "driver", None)
+        if driver is not None:
+            await driver.close()
+
+    async def search_literature(self, query: str, sources: list[str] | None, date_from: str | None, date_to: str | None, limit: int) -> SearchResponse:
+        papers = await self.providers.search_all(query=query, limit=limit, sources=sources, date_from=date_from, date_to=date_to)
+        await self.repository.save_papers(papers)
+        for paper in papers:
+            await self.graph_store.upsert_paper(paper)
+            await self.graph_store.add_related(paper)
+        current_date = datetime.now(self.settings.tzinfo).date().isoformat()
+        return SearchResponse(query=query, current_date=current_date, results=papers, sources_used=sources or self.providers.provider_names())
+
+    async def get_paper(self, identifier: str, provider: str | None = None) -> PaperRecord | None:
+        cached = await self.repository.get_paper(identifier, provider=provider)
+        if cached:
+            return cached
+        paper = await self.providers.get_paper(identifier, provider_name=provider)
+        if paper:
+            await self.repository.save_paper(paper)
+            await self.graph_store.upsert_paper(paper)
+            await self.graph_store.add_related(paper)
+        return paper
+
+    async def download_articles(self, identifiers: Sequence[str], preferred_formats: Sequence[str]) -> list[DownloadResult]:
+        results: list[DownloadResult] = []
+        for identifier in identifiers:
+            paper = await self.get_paper(identifier)
+            if paper is None:
+                continue
+            download = await self.downloads.download_paper(paper, preferred_formats)
+            results.append(await self.rag.index_download(download))
+        return results
+
+    async def graph_lookup(self, seed_ids: Sequence[str], limit: int = 25) -> GraphLookupResponse:
+        return await self.graph_store.neighborhood(seed_ids, limit=limit)
+
+    async def recommend(self, query_or_ids: Sequence[str], limit: int = 10) -> RecommendationResponse:
+        return await self.recommendations.recommend(query_or_ids, limit=limit)
+
+    async def rag_query(self, question: str, collections: Sequence[str] | None = None, limit: int = 6) -> RagResponse:
+        return await self.rag.query(question, collections=collections, limit=limit)
+
+    async def bootstrap_openalex(self, max_files: int | None = None, updated_since: str | None = None) -> dict[str, Any]:
+        return await self.openalex_bulk.bootstrap(max_files=max_files, updated_since=updated_since)
+
+    async def bootstrap_arxiv_inventory(self, kind: str, max_archives: int | None = None) -> dict[str, Any]:
+        return await self.arxiv_bulk.bootstrap_inventory(kind=kind, max_archives=max_archives)
+
+    async def fetch_arxiv_members(self, identifiers: Sequence[str], kind: str) -> list[str]:
+        return await self.arxiv_bulk.fetch_members(identifiers=identifiers, kind=kind)

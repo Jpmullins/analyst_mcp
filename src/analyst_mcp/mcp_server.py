@@ -1,0 +1,114 @@
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Annotated
+
+from mcp.server.fastmcp import FastMCP
+from pydantic import Field
+
+from .services import AnalystService
+
+
+def build_mcp_server(service: AnalystService) -> FastMCP:
+    mcp = FastMCP("analyst-mcp")
+
+    @mcp.tool(description="Search academic and research sources with date awareness and provider filters.")
+    async def search_literature(
+        query: Annotated[str, Field(description="Natural language search query")],
+        sources: Annotated[list[str] | None, Field(description="Subset of providers to search")] = None,
+        date_from: Annotated[str | None, Field(description="Inclusive YYYY-MM-DD lower bound")] = None,
+        date_to: Annotated[str | None, Field(description="Inclusive YYYY-MM-DD upper bound")] = None,
+        limit: Annotated[int, Field(description="Maximum papers to return", ge=1, le=25)] = 10,
+    ) -> dict:
+        return (await service.search_literature(query, sources, date_from, date_to, limit)).model_dump(mode="json")
+
+    @mcp.tool(description="Get a normalized paper record by canonical id or source id.")
+    async def get_paper(
+        identifier: Annotated[str, Field(description="Canonical paper id or provider-specific id")],
+        provider: Annotated[str | None, Field(description="Optional provider hint")] = None,
+        include_graph: Annotated[bool, Field(description="Include graph neighborhood in the response")] = False,
+    ) -> dict:
+        paper = await service.get_paper(identifier, provider=provider)
+        if paper is None:
+            return {"error": "paper_not_found", "identifier": identifier}
+        payload = {"paper": paper.model_dump(mode="json")}
+        if include_graph:
+            payload["graph"] = (await service.graph_lookup([paper.canonical_id])).model_dump(mode="json")
+        return payload
+
+    @mcp.tool(description="Download articles to organized local or object storage and index them for RAG.")
+    async def download_articles(
+        identifiers: Annotated[list[str], Field(description="Canonical or source-specific paper identifiers")],
+        preferred_formats: Annotated[list[str], Field(description="Preferred artifact order such as ['pdf']")] = ["pdf"],
+    ) -> list[dict]:
+        results = await service.download_articles(identifiers, preferred_formats)
+        return [result.model_dump(mode="json") for result in results]
+
+    @mcp.tool(description="Traverse the academic knowledge graph around one or more seed papers.")
+    async def graph_lookup(
+        seed_ids: Annotated[list[str], Field(description="Canonical paper ids")],
+        limit: Annotated[int, Field(description="Maximum graph relationships to return", ge=1, le=100)] = 25,
+    ) -> dict:
+        return (await service.graph_lookup(seed_ids, limit=limit)).model_dump(mode="json")
+
+    @mcp.tool(description="Recommend related papers using graph structure and citation signals.")
+    async def recommend_papers(
+        query_or_ids: Annotated[list[str], Field(description="Canonical paper ids or title fragments")],
+        limit: Annotated[int, Field(description="Maximum recommendations", ge=1, le=25)] = 10,
+    ) -> dict:
+        return (await service.recommend(query_or_ids, limit=limit)).model_dump(mode="json")
+
+    @mcp.tool(description="Query the local indexed article corpus and return grounded retrieval results.")
+    async def rag_query(
+        question: Annotated[str, Field(description="Research question")],
+        collections: Annotated[list[str] | None, Field(description="Optional collection names")]=None,
+        limit: Annotated[int, Field(description="Maximum supporting chunks", ge=1, le=20)] = 6,
+    ) -> dict:
+        return (await service.rag_query(question, collections=collections, limit=limit)).model_dump(mode="json")
+
+    @mcp.tool(description="Get ingestion status for a provider.")
+    async def ingest_status(provider: Annotated[str, Field(description="Provider name")]) -> dict:
+        return service.ingestion.status(provider).model_dump(mode="json")
+
+    @mcp.tool(description="Estimate whether the current host can support a planned bootstrap/import workload.")
+    async def bootstrap_preflight(
+        projected_bytes: Annotated[int, Field(description="Estimated dataset size in bytes", ge=1)],
+        projected_memory_gb: Annotated[int, Field(description="Estimated import memory requirement in GiB", ge=1)],
+    ) -> dict:
+        return service.ingestion.capacity_estimate(projected_bytes, projected_memory_gb).model_dump(mode="json")
+
+    @mcp.tool(description="Bootstrap historical OpenAlex works data from the public snapshot.")
+    async def bootstrap_openalex_snapshot(
+        max_files: Annotated[int | None, Field(description="Maximum snapshot files to process", ge=1)] = None,
+        updated_since: Annotated[str | None, Field(description="Optional updated_date lower bound, YYYY-MM-DD")] = None,
+    ) -> dict:
+        return await service.bootstrap_openalex(max_files=max_files, updated_since=updated_since)
+
+    @mcp.tool(description="Index arXiv archive manifests from S3 for later selective extraction.")
+    async def bootstrap_arxiv_inventory(
+        kind: Annotated[str, Field(description="Archive kind: pdf or src")] = "src",
+        max_archives: Annotated[int | None, Field(description="Maximum archives to index", ge=1)] = None,
+    ) -> dict:
+        return await service.bootstrap_arxiv_inventory(kind=kind, max_archives=max_archives)
+
+    @mcp.tool(description="Fetch specific arXiv archive members from bulk tar files and discard unused archive contents.")
+    async def fetch_arxiv_archive_members(
+        identifiers: Annotated[list[str], Field(description="arXiv identifiers to extract")],
+        kind: Annotated[str, Field(description="Archive kind: pdf or src")] = "src",
+    ) -> list[str]:
+        return await service.fetch_arxiv_members(identifiers=identifiers, kind=kind)
+
+    @mcp.resource("time://today", description="Current date context for relative research queries.")
+    def current_date() -> str:
+        return f"{service.settings.timezone} {datetime.now(service.settings.tzinfo).date().isoformat()}"
+
+    @mcp.resource("paper://{canonical_id}", description="Normalized paper record by canonical id.")
+    async def paper_resource(canonical_id: str) -> dict:
+        paper = await service.get_paper(canonical_id)
+        return {} if paper is None else paper.model_dump(mode="json")
+
+    @mcp.resource("graph://paper/{canonical_id}", description="Graph neighborhood for a canonical paper id.")
+    async def graph_resource(canonical_id: str) -> dict:
+        return (await service.graph_lookup([canonical_id])).model_dump(mode="json")
+
+    return mcp

@@ -1,0 +1,185 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Sequence
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+from .config import Settings
+from .models import PaperRecord
+
+
+class LocalPaperStore:
+    def __init__(self, settings: Settings) -> None:
+        self.path = settings.index_root / "papers.json"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.path.exists():
+            self.path.write_text("{}")
+
+    async def initialize(self) -> None:
+        return None
+
+    async def save_paper(self, paper: PaperRecord) -> None:
+        manifest = self._load_manifest()
+        manifest[paper.canonical_id] = paper.model_dump(mode="json")
+        self.path.write_text(json.dumps(manifest, indent=2, sort_keys=True))
+
+    async def save_papers(self, papers: Sequence[PaperRecord]) -> None:
+        manifest = self._load_manifest()
+        for paper in papers:
+            manifest[paper.canonical_id] = paper.model_dump(mode="json")
+        self.path.write_text(json.dumps(manifest, indent=2, sort_keys=True))
+
+    async def get_paper(self, identifier: str, provider: str | None = None) -> PaperRecord | None:
+        manifest = self._load_manifest()
+        if identifier in manifest:
+            return PaperRecord.model_validate(manifest[identifier])
+        for payload in manifest.values():
+            if payload.get("source_id") == identifier and (provider is None or payload.get("provider") == provider):
+                return PaperRecord.model_validate(payload)
+        return None
+
+    async def all_papers(self) -> list[PaperRecord]:
+        return [PaperRecord.model_validate(payload) for payload in self._load_manifest().values()]
+
+    def _load_manifest(self) -> dict[str, Any]:
+        return json.loads(self.path.read_text() or "{}")
+
+
+class PostgresPaperStore:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+
+    async def initialize(self) -> None:
+        async with await self._connect() as conn:
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS papers (
+                    canonical_id TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    source_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    abstract TEXT,
+                    published_at TIMESTAMPTZ,
+                    updated_at TIMESTAMPTZ,
+                    doi TEXT,
+                    authors JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    topics JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    citation_count INTEGER,
+                    reference_count INTEGER,
+                    venue TEXT,
+                    url TEXT,
+                    pdf_url TEXT,
+                    source_urls JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    raw JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    updated_row_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                """
+            )
+            await conn.execute("CREATE INDEX IF NOT EXISTS papers_provider_source_idx ON papers (provider, source_id)")
+            await conn.execute("CREATE INDEX IF NOT EXISTS papers_doi_idx ON papers (doi)")
+
+    async def save_paper(self, paper: PaperRecord) -> None:
+        await self.save_papers([paper])
+
+    async def save_papers(self, papers: Sequence[PaperRecord]) -> None:
+        rows = [
+            (
+                paper.canonical_id,
+                paper.provider,
+                paper.source_id,
+                paper.title,
+                paper.abstract,
+                paper.published_at,
+                paper.updated_at,
+                paper.doi,
+                Jsonb([author.model_dump(mode="json") for author in paper.authors]),
+                Jsonb(paper.topics),
+                paper.citation_count,
+                paper.reference_count,
+                paper.venue,
+                paper.url,
+                paper.pdf_url,
+                Jsonb(paper.source_urls),
+                Jsonb(paper.raw),
+            )
+            for paper in papers
+        ]
+        async with await self._connect() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.executemany(
+                """
+                INSERT INTO papers (
+                    canonical_id, provider, source_id, title, abstract, published_at, updated_at, doi,
+                    authors, topics, citation_count, reference_count, venue, url, pdf_url, source_urls, raw
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (canonical_id) DO UPDATE
+                SET provider = EXCLUDED.provider,
+                    source_id = EXCLUDED.source_id,
+                    title = EXCLUDED.title,
+                    abstract = EXCLUDED.abstract,
+                    published_at = EXCLUDED.published_at,
+                    updated_at = EXCLUDED.updated_at,
+                    doi = EXCLUDED.doi,
+                    authors = EXCLUDED.authors,
+                    topics = EXCLUDED.topics,
+                    citation_count = EXCLUDED.citation_count,
+                    reference_count = EXCLUDED.reference_count,
+                    venue = EXCLUDED.venue,
+                    url = EXCLUDED.url,
+                    pdf_url = EXCLUDED.pdf_url,
+                    source_urls = EXCLUDED.source_urls,
+                    raw = EXCLUDED.raw,
+                    updated_row_at = NOW()
+                """,
+                rows,
+                )
+
+    async def get_paper(self, identifier: str, provider: str | None = None) -> PaperRecord | None:
+        async with await self._connect() as conn:
+            if identifier.startswith("paper:"):
+                cursor = await conn.execute("SELECT * FROM papers WHERE canonical_id = %s LIMIT 1", (identifier,))
+            elif provider:
+                cursor = await conn.execute("SELECT * FROM papers WHERE provider = %s AND source_id = %s LIMIT 1", (provider, identifier))
+            else:
+                cursor = await conn.execute(
+                    "SELECT * FROM papers WHERE source_id = %s OR doi = %s OR canonical_id = %s LIMIT 1",
+                    (identifier, identifier, identifier),
+                )
+            row = await cursor.fetchone()
+        return self._row_to_paper(row) if row else None
+
+    async def all_papers(self) -> list[PaperRecord]:
+        async with await self._connect() as conn:
+            cursor = await conn.execute("SELECT * FROM papers")
+            rows = await cursor.fetchall()
+        return [self._row_to_paper(row) for row in rows]
+
+    def _row_to_paper(self, row: dict[str, Any]) -> PaperRecord:
+        return PaperRecord(
+            canonical_id=row["canonical_id"],
+            provider=row["provider"],
+            source_id=row["source_id"],
+            title=row["title"],
+            abstract=row["abstract"],
+            published_at=row["published_at"],
+            updated_at=row["updated_at"],
+            doi=row["doi"],
+            authors=row["authors"] or [],
+            topics=row["topics"] or [],
+            citation_count=row["citation_count"],
+            reference_count=row["reference_count"],
+            venue=row["venue"],
+            url=row["url"],
+            pdf_url=row["pdf_url"],
+            source_urls=row["source_urls"] or [],
+            raw=row["raw"] or {},
+        )
+
+    async def _connect(self) -> psycopg.AsyncConnection:
+        return await psycopg.AsyncConnection.connect(self.settings.postgres_dsn, autocommit=True, row_factory=dict_row)

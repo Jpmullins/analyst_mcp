@@ -1,0 +1,2 @@
+[console_scripts]
+analyst-mcp = analyst_mcp.cli:app

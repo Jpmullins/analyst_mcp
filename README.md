@@ -1,1 +1,104 @@
 # analyst_mcp
+
+Python MCP server for academic and intelligence analyst research workflows.
+
+## What is implemented
+- Streamable HTTP MCP endpoint mounted at `/mcp`, suitable for MCP-aware clients and gateways.
+- API-key protection for MCP traffic with `Authorization: Bearer` or `x-api-key`.
+- Multi-source provider adapters for arXiv, OpenAlex, and Semantic Scholar.
+- Date-aware search responses that include the current local research date.
+- Download pipeline that stores papers by provider/source id and indexes extracted text for RAG.
+- Knowledge-graph abstraction with Neo4j support and an in-memory fallback for development/tests.
+- Recommendation flow based on graph topics and citation-weighted candidate scoring.
+- Daily sync CLI and Docker Compose stack with Postgres, Neo4j, Redis, and MinIO.
+- Tar selective extraction helper for arXiv bulk archives.
+
+## Quick start
+1. Copy `.env.example` to `.env` and set at least `ANALYST_MCP_API_KEY` and `ANALYST_MCP_CONTACT_EMAIL`.
+2. Start the stack:
+
+```bash
+docker compose up --build
+```
+
+3. Check the HTTP wrapper:
+
+```bash
+curl http://localhost:8000/health
+curl http://localhost:8000/providers
+```
+
+4. Connect an MCP client to `http://localhost:8000/mcp` and send the API key.
+
+## Local commands
+Install locally:
+
+```bash
+python3 -m pip install -e '.[dev]'
+```
+
+Run the server:
+
+```bash
+analyst-mcp serve
+```
+
+Run one sync pass:
+
+```bash
+analyst-mcp sync --sources arxiv,openalex,semantic_scholar
+```
+
+Estimate bootstrap capacity:
+
+```bash
+analyst-mcp capacity-estimate 500000000000 64
+```
+
+Bootstrap OpenAlex works from the public snapshot:
+
+```bash
+analyst-mcp bootstrap-openalex --max-files 2
+```
+
+Index arXiv archive manifests and fetch specific source members:
+
+```bash
+analyst-mcp bootstrap-arxiv --kind src --max-archives 10
+analyst-mcp fetch-arxiv-members 2401.01234 2401.05678 --kind src
+```
+
+Run tests:
+
+```bash
+pytest
+```
+
+## MCP tools
+- `search_literature(query, sources, date_from, date_to, limit)`
+- `get_paper(identifier, provider, include_graph)`
+- `download_articles(identifiers, preferred_formats)`
+- `graph_lookup(seed_ids, limit)`
+- `recommend_papers(query_or_ids, limit)`
+- `rag_query(question, collections, limit)`
+- `ingest_status(provider)`
+- `bootstrap_preflight(projected_bytes, projected_memory_gb)`
+- `bootstrap_openalex_snapshot(max_files, updated_since)`
+- `bootstrap_arxiv_inventory(kind, max_archives)`
+- `fetch_arxiv_archive_members(identifiers, kind)`
+
+## MCP resources
+- `time://today`
+- `paper://{canonical_id}`
+- `graph://paper/{canonical_id}`
+
+## Provider notes
+- arXiv: the implementation enforces a conservative `1 request / 3 seconds` limiter and is designed to prefer bulk/OAI-style workflows for large syncs.
+- OpenAlex: requests include the contact email and stay inside common-pool assumptions.
+- Semantic Scholar: requests use an API key when provided and keep a conservative per-second default until the deployment tier is known.
+
+## Current limitations
+- The vector retrieval path uses Postgres/pgvector when `ANALYST_MCP_POSTGRES_DSN` is configured and falls back to local JSONL in no-database test/dev mode.
+- The OpenAlex bulk ingester currently targets `works`, which is enough to build paper, author, topic, and citation edges but does not yet import the separate author/source/institution snapshots as first-class entities.
+- arXiv bulk support currently indexes the official archive manifests and extracts targeted members from tar files; it does not yet maintain a fully normalized historical metadata mirror.
+- OCR is intentionally deferred; born-digital PDFs and text artifacts are the supported inputs in this version.

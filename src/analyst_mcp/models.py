@@ -1,0 +1,127 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, HttpUrl
+
+
+class Author(BaseModel):
+    name: str
+    author_id: str | None = None
+    affiliation: str | None = None
+
+
+class DownloadCandidate(BaseModel):
+    url: str
+    label: str
+    mime_type: str | None = None
+
+
+class PaperRecord(BaseModel):
+    canonical_id: str
+    provider: str
+    source_id: str
+    title: str
+    abstract: str | None = None
+    published_at: datetime | None = None
+    updated_at: datetime | None = None
+    doi: str | None = None
+    authors: list[Author] = Field(default_factory=list)
+    topics: list[str] = Field(default_factory=list)
+    citation_count: int | None = None
+    reference_count: int | None = None
+    venue: str | None = None
+    url: str | None = None
+    pdf_url: str | None = None
+    source_urls: list[str] = Field(default_factory=list)
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+class SearchResponse(BaseModel):
+    query: str
+    current_date: str
+    results: list[PaperRecord]
+    sources_used: list[str]
+
+
+class DownloadResult(BaseModel):
+    canonical_id: str
+    provider: str
+    path: str
+    mime_type: str | None = None
+    bytes_written: int
+    extracted_text_path: str | None = None
+
+
+class GraphNode(BaseModel):
+    node_id: str
+    label: str
+    kind: str
+    properties: dict[str, Any] = Field(default_factory=dict)
+
+
+class GraphEdge(BaseModel):
+    source: str
+    target: str
+    relation: str
+    weight: float = 1.0
+
+
+class GraphLookupResponse(BaseModel):
+    seed_ids: list[str]
+    nodes: list[GraphNode]
+    edges: list[GraphEdge]
+
+
+class Recommendation(BaseModel):
+    canonical_id: str
+    title: str
+    score: float
+    reasons: list[str] = Field(default_factory=list)
+    provider: str
+
+
+class RecommendationResponse(BaseModel):
+    recommendations: list[Recommendation]
+    strategy: str
+
+
+class ChunkRecord(BaseModel):
+    chunk_id: str
+    canonical_id: str
+    text: str
+    score: float
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class RagResponse(BaseModel):
+    answer: str
+    supporting_chunks: list[ChunkRecord]
+    current_date: str
+
+
+class IngestStatus(BaseModel):
+    provider: str
+    status: Literal["idle", "running", "completed", "failed"]
+    last_run_at: datetime | None = None
+    items_processed: int = 0
+    detail: str | None = None
+
+
+class CapacityEstimate(BaseModel):
+    projected_bytes: int
+    free_bytes: int
+    required_bytes: int
+    projected_memory_gb: int
+    allowed: bool
+    detail: str
+
+
+class JobRecord(BaseModel):
+    job_id: str
+    provider: str
+    mode: Literal["daily", "bootstrap"]
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    status: Literal["queued", "running", "completed", "failed"] = "queued"
+    detail: str | None = None
