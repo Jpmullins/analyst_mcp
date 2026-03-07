@@ -144,9 +144,9 @@ class OpenAlexBulkIngester:
 
 
 class ArxivBulkIngester:
-    def __init__(self, settings: Settings, storage_root: Path) -> None:
+    def __init__(self, settings: Settings, object_store: Any) -> None:
         self.settings = settings
-        self.storage_root = storage_root
+        self.object_store = object_store
         self.checkpoints = BulkCheckpointStore(settings)
 
     async def bootstrap_inventory(self, kind: str, max_archives: int | None = None) -> dict[str, Any]:
@@ -169,7 +169,7 @@ class ArxivBulkIngester:
                 continue
             archive_path = await self._download_archive(archive["filename"])
             try:
-                saved.extend(self._extract_identifier_members(archive_path, identifier, kind))
+                saved.extend(await self._extract_identifier_members(archive_path, identifier, kind))
             finally:
                 archive_path.unlink(missing_ok=True)
         return saved
@@ -223,11 +223,9 @@ class ArxivBulkIngester:
                     handle.write(chunk)
                 return Path(handle.name)
 
-    def _extract_identifier_members(self, archive_path: Path, identifier: str, kind: str) -> list[str]:
+    async def _extract_identifier_members(self, archive_path: Path, identifier: str, kind: str) -> list[str]:
         saved: list[str] = []
         needle = self._normalize_identifier(identifier)
-        destination_dir = self.storage_root / "arxiv" / identifier.replace("/", "_")
-        destination_dir.mkdir(parents=True, exist_ok=True)
         with tarfile.open(archive_path) as archive:
             for member in archive.getmembers():
                 compact_name = self._normalize_identifier(member.name)
@@ -236,9 +234,8 @@ class ArxivBulkIngester:
                 source = archive.extractfile(member)
                 if source is None:
                     continue
-                destination = destination_dir / Path(member.name).name
-                with destination.open("wb") as handle:
-                    handle.write(source.read())
+                relative_path = f"arxiv/{identifier.replace('/', '_')}/{Path(member.name).name}"
+                destination = await self.object_store.put_bytes(relative_path, source.read())
                 saved.append(str(destination))
         return saved
 

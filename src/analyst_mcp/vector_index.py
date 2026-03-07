@@ -10,6 +10,7 @@ from typing import Iterable, Sequence
 import psycopg
 from pgvector import Vector
 from pgvector.psycopg import register_vector_async
+from psycopg.errors import DuplicateTable, UniqueViolation
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -101,11 +102,13 @@ class PostgresVectorIndex:
                 )
                 """
             )
-            await conn.execute(
-                f"CREATE INDEX IF NOT EXISTS {self.table_name}_canonical_id_idx ON {self.table_name} (canonical_id)"
+            await self._create_index(
+                conn,
+                f"CREATE INDEX IF NOT EXISTS {self.table_name}_canonical_id_idx ON {self.table_name} (canonical_id)",
             )
-            await conn.execute(
-                f"CREATE INDEX IF NOT EXISTS {self.table_name}_embedding_idx ON {self.table_name} USING hnsw (embedding vector_cosine_ops)"
+            await self._create_index(
+                conn,
+                f"CREATE INDEX IF NOT EXISTS {self.table_name}_embedding_idx ON {self.table_name} USING hnsw (embedding vector_cosine_ops)",
             )
 
     async def replace_chunks(self, canonical_id: str, chunks: Sequence[ChunkRecord], embeddings: Sequence[Sequence[float]]) -> None:
@@ -165,3 +168,9 @@ class PostgresVectorIndex:
         if register_vector:
             await register_vector_async(conn)
         return conn
+
+    async def _create_index(self, conn: psycopg.AsyncConnection, statement: str) -> None:
+        try:
+            await conn.execute(statement)
+        except (DuplicateTable, UniqueViolation):
+            return

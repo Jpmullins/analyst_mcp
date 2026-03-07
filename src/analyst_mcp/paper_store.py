@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 import psycopg
+from psycopg.errors import DuplicateTable, UniqueViolation
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -80,8 +81,8 @@ class PostgresPaperStore:
                 )
                 """
             )
-            await conn.execute("CREATE INDEX IF NOT EXISTS papers_provider_source_idx ON papers (provider, source_id)")
-            await conn.execute("CREATE INDEX IF NOT EXISTS papers_doi_idx ON papers (doi)")
+            await self._create_index(conn, "CREATE INDEX IF NOT EXISTS papers_provider_source_idx ON papers (provider, source_id)")
+            await self._create_index(conn, "CREATE INDEX IF NOT EXISTS papers_doi_idx ON papers (doi)")
 
     async def save_paper(self, paper: PaperRecord) -> None:
         await self.save_papers([paper])
@@ -183,3 +184,9 @@ class PostgresPaperStore:
 
     async def _connect(self) -> psycopg.AsyncConnection:
         return await psycopg.AsyncConnection.connect(self.settings.postgres_dsn, autocommit=True, row_factory=dict_row)
+
+    async def _create_index(self, conn: psycopg.AsyncConnection, statement: str) -> None:
+        try:
+            await conn.execute(statement)
+        except (DuplicateTable, UniqueViolation):
+            return

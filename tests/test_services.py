@@ -10,10 +10,25 @@ import respx
 from fastapi.testclient import TestClient
 
 from analyst_mcp.api import create_app
+from analyst_mcp.bulk_ingest import ArxivBulkIngester
 from analyst_mcp.config import Settings
-from analyst_mcp.models import PaperRecord
+from analyst_mcp.models import DownloadResult, PaperRecord
 from analyst_mcp.providers import extract_tar_member
-from analyst_mcp.services import AnalystService
+from analyst_mcp.services import AnalystService, LiteLLMService, RagIndexService
+from analyst_mcp.vector_index import EmbeddingService, LocalChunkIndex
+
+
+class FakeS3ObjectStore:
+    def __init__(self, bucket: str) -> None:
+        self.bucket = bucket
+        self.objects: dict[str, bytes] = {}
+
+    async def put_bytes(self, relative_path: str, content: bytes) -> str:
+        self.objects[relative_path] = content
+        return f"s3://{self.bucket}/{relative_path}"
+
+    async def read_bytes(self, relative_path: str) -> bytes:
+        return self.objects[relative_path]
 
 
 @pytest.mark.asyncio
@@ -131,6 +146,31 @@ async def test_collect_articles_searches_then_downloads(tmp_path: Path, monkeypa
     assert result.skipped_ids == []
 
 
+@pytest.mark.asyncio
+@respx.mock
+async def test_rejects_html_landing_pages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANALYST_MCP_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("ANALYST_MCP_STORAGE_ROOT", str(tmp_path / "articles"))
+    monkeypatch.setenv("ANALYST_MCP_INDEX_ROOT", str(tmp_path / "indexes"))
+    monkeypatch.setenv("ANALYST_MCP_RAW_ROOT", str(tmp_path / "raw"))
+    service = AnalystService(Settings())
+    paper = PaperRecord(
+        canonical_id="paper:html",
+        provider="openalex",
+        source_id="WHTML",
+        title="Landing Page Only",
+        source_urls=["https://openalex.org/WHTML"],
+    )
+    respx.get("https://openalex.org/WHTML").mock(
+        return_value=httpx.Response(200, text="<html><head><title>OpenAlex</title></head><body>landing page</body></html>", headers={"content-type": "text/html; charset=UTF-8"})
+    )
+    try:
+        with pytest.raises(ValueError):
+            await service.downloads.download_paper(paper, ["source"])
+    finally:
+        await service.close()
+
+
 def test_extract_tar_member(tmp_path: Path) -> None:
     archive_path = tmp_path / "sample.tar"
     with tarfile.open(archive_path, "w") as archive:
@@ -142,8 +182,70 @@ def test_extract_tar_member(tmp_path: Path) -> None:
     assert destination.read_text() == "important content"
 
 
-def test_api_key_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.asyncio
+async def test_rag_indexes_s3_backed_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANALYST_MCP_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("ANALYST_MCP_STORAGE_ROOT", str(tmp_path / "articles"))
+    monkeypatch.setenv("ANALYST_MCP_INDEX_ROOT", str(tmp_path / "indexes"))
+    monkeypatch.setenv("ANALYST_MCP_RAW_ROOT", str(tmp_path / "raw"))
+    monkeypatch.setenv("ANALYST_MCP_S3_BUCKET", "analyst-mcp")
+    settings = Settings()
+    object_store = FakeS3ObjectStore("analyst-mcp")
+    object_store.objects["openalex/W1/W1.pdf"] = b"embodied ai systems and uas autonomy"
+    chunk_index = LocalChunkIndex(settings)
+    rag = RagIndexService(
+        settings,
+        repository=None,
+        llm=LiteLLMService(settings),
+        embedder=EmbeddingService(settings),
+        chunk_index=chunk_index,
+        object_store=object_store,
+    )
+
+    result = await rag.index_download(
+        DownloadResult(
+            canonical_id="paper:test",
+            provider="openalex",
+            path="s3://analyst-mcp/openalex/W1/W1.pdf",
+            bytes_written=35,
+        )
+    )
+
+    assert result.extracted_text_path == "s3://analyst-mcp/openalex/W1/W1.txt"
+    assert object_store.objects["openalex/W1/W1.txt"] == b"embodied ai systems and uas autonomy"
+    assert await chunk_index.read_chunks()
+
+
+@pytest.mark.asyncio
+async def test_arxiv_bulk_extraction_uses_object_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANALYST_MCP_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("ANALYST_MCP_STORAGE_ROOT", str(tmp_path / "articles"))
+    monkeypatch.setenv("ANALYST_MCP_INDEX_ROOT", str(tmp_path / "indexes"))
+    monkeypatch.setenv("ANALYST_MCP_RAW_ROOT", str(tmp_path / "raw"))
+    monkeypatch.setenv("ANALYST_MCP_S3_BUCKET", "analyst-mcp")
+    settings = Settings()
+    object_store = FakeS3ObjectStore("analyst-mcp")
+    ingester = ArxivBulkIngester(settings, object_store)
+
+    archive_path = tmp_path / "sample.tar"
+    with tarfile.open(archive_path, "w") as archive:
+        payload = b"bulk archive member"
+        info = tarfile.TarInfo(name="2401.01234v1.pdf")
+        info.size = len(payload)
+        archive.addfile(info, io.BytesIO(payload))
+
+    saved = await ingester._extract_identifier_members(archive_path, "2401.01234", "pdf")
+
+    assert saved == ["s3://analyst-mcp/arxiv/2401.01234/2401.01234v1.pdf"]
+    assert object_store.objects["arxiv/2401.01234/2401.01234v1.pdf"] == b"bulk archive member"
+
+
+def test_api_key_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ANALYST_MCP_API_KEY", "secret")
+    monkeypatch.setenv("ANALYST_MCP_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("ANALYST_MCP_STORAGE_ROOT", str(tmp_path / "articles"))
+    monkeypatch.setenv("ANALYST_MCP_INDEX_ROOT", str(tmp_path / "indexes"))
+    monkeypatch.setenv("ANALYST_MCP_RAW_ROOT", str(tmp_path / "raw"))
     app = create_app()
     client = TestClient(app)
     assert client.get("/health").status_code == 200

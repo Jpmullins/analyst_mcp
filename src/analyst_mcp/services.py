@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import hashlib
 import json
 import math
@@ -9,6 +10,7 @@ from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable, Sequence
+from urllib.parse import urlparse
 from uuid import uuid4
 
 import aioboto3
@@ -25,6 +27,24 @@ from .paper_store import LocalPaperStore, PostgresPaperStore
 from .providers import ArxivProvider, OpenAlexProvider, ProviderRegistry, SemanticScholarProvider
 from .vector_index import EmbeddingService, LocalChunkIndex, PostgresVectorIndex
 
+ARTIFACT_SUFFIXES = {
+    ".pdf",
+    ".txt",
+    ".text",
+    ".md",
+    ".tex",
+    ".xml",
+    ".json",
+    ".csv",
+    ".tsv",
+    ".zip",
+    ".gz",
+    ".tgz",
+    ".tar",
+    ".docx",
+    ".doc",
+}
+
 
 class LocalObjectStore:
     def __init__(self, root: Path) -> None:
@@ -36,6 +56,9 @@ class LocalObjectStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content)
         return path
+
+    async def read_bytes(self, relative_path: str) -> bytes:
+        return (self.root / relative_path).read_bytes()
 
     async def read_text(self, relative_path: str) -> str:
         return (self.root / relative_path).read_text()
@@ -54,6 +77,16 @@ class S3ObjectStore:
         async with session.client("s3", endpoint_url=self.settings.minio_endpoint or None) as client:
             await client.put_object(Bucket=self.settings.s3_bucket, Key=relative_path, Body=content)
         return f"s3://{self.settings.s3_bucket}/{relative_path}"
+
+    async def read_bytes(self, relative_path: str) -> bytes:
+        session = aioboto3.Session(
+            aws_access_key_id=self.settings.aws_access_key_id,
+            aws_secret_access_key=self.settings.aws_secret_access_key.get_secret_value() if self.settings.aws_secret_access_key else None,
+            region_name=self.settings.aws_region,
+        )
+        async with session.client("s3", endpoint_url=self.settings.minio_endpoint or None) as client:
+            response = await client.get_object(Bucket=self.settings.s3_bucket, Key=relative_path)
+            return await response["Body"].read()
 
 
 class GraphStore:
@@ -350,45 +383,102 @@ class DownloadService:
         self.object_store = LocalObjectStore(settings.storage_root) if backend == "local" else S3ObjectStore(settings)
 
     async def download_paper(self, paper: PaperRecord, preferred_formats: Sequence[str]) -> DownloadResult:
-        urls = [paper.pdf_url] if "pdf" in preferred_formats and paper.pdf_url else []
-        urls.extend(url for url in paper.source_urls if url and url not in urls)
+        urls = self._candidate_urls(paper, preferred_formats)
         if not urls:
             raise ValueError(f"No downloadable artifacts for {paper.canonical_id}")
-        target_url = urls[0]
-        response = await self.client.get(target_url, headers={"User-Agent": self.settings.user_agent()})
-        response.raise_for_status()
-        content_type = response.headers.get("content-type", "")
-        suffix = ".pdf" if content_type.startswith("application/pdf") else Path(target_url).suffix or ".bin"
-        relative_path = f"{paper.provider}/{paper.source_id}/{paper.source_id}{suffix}"
-        stored = await self.object_store.put_bytes(relative_path, response.content)
-        return DownloadResult(
-            canonical_id=paper.canonical_id,
-            provider=paper.provider,
-            path=str(stored),
-            mime_type=response.headers.get("content-type"),
-            bytes_written=len(response.content),
-        )
+        last_error: Exception | None = None
+        for target_url in urls:
+            try:
+                response = await self.client.get(target_url, headers={"User-Agent": self.settings.user_agent()})
+                response.raise_for_status()
+                content_type = response.headers.get("content-type", "")
+                if not self._is_artifact_response(target_url, content_type):
+                    last_error = ValueError(f"Rejected non-artifact response from {target_url} ({content_type or 'unknown'})")
+                    continue
+                suffix = self._artifact_suffix(target_url, content_type)
+                relative_path = f"{paper.provider}/{paper.source_id}/{paper.source_id}{suffix}"
+                stored = await self.object_store.put_bytes(relative_path, response.content)
+                return DownloadResult(
+                    canonical_id=paper.canonical_id,
+                    provider=paper.provider,
+                    path=str(stored),
+                    mime_type=response.headers.get("content-type"),
+                    bytes_written=len(response.content),
+                )
+            except Exception as exc:
+                last_error = exc
+        raise ValueError(f"No downloadable artifacts for {paper.canonical_id}") from last_error
+
+    def _candidate_urls(self, paper: PaperRecord, preferred_formats: Sequence[str]) -> list[str]:
+        urls: list[str] = []
+        preferred = {value.lower() for value in preferred_formats}
+        if "pdf" in preferred and paper.pdf_url:
+            urls.append(paper.pdf_url)
+        if preferred.intersection({"source", "text", "html"}):
+            urls.extend(url for url in paper.source_urls if url and url not in urls and self._looks_like_artifact_url(url))
+        return urls
+
+    def _artifact_suffix(self, target_url: str, content_type: str) -> str:
+        if content_type.startswith("application/pdf"):
+            return ".pdf"
+        suffix = Path(urlparse(target_url).path).suffix.lower()
+        if suffix in ARTIFACT_SUFFIXES:
+            return suffix
+        if content_type.startswith("text/plain"):
+            return ".txt"
+        if content_type.startswith("application/json"):
+            return ".json"
+        if content_type.startswith("application/xml") or content_type.startswith("text/xml"):
+            return ".xml"
+        return ".bin"
+
+    def _looks_like_artifact_url(self, url: str) -> bool:
+        parsed = urlparse(url)
+        suffix = Path(parsed.path).suffix.lower()
+        if suffix in ARTIFACT_SUFFIXES:
+            return True
+        return any(token in parsed.path.lower() for token in ("/pdf", "/e-print", "/download", "/source"))
+
+    def _is_artifact_response(self, target_url: str, content_type: str) -> bool:
+        lowered = content_type.lower()
+        if lowered.startswith("text/html"):
+            return False
+        if lowered.startswith(("application/pdf", "text/plain", "application/json", "application/xml", "text/xml")):
+            return True
+        if lowered.startswith("application/octet-stream"):
+            return self._looks_like_artifact_url(target_url)
+        suffix = Path(urlparse(target_url).path).suffix.lower()
+        return suffix in ARTIFACT_SUFFIXES
 
 
 class RagIndexService:
-    def __init__(self, settings: Settings, repository: ArticleRepository, llm: LiteLLMService, embedder: EmbeddingService, chunk_index: LocalChunkIndex | PostgresVectorIndex) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        repository: ArticleRepository,
+        llm: LiteLLMService,
+        embedder: EmbeddingService,
+        chunk_index: LocalChunkIndex | PostgresVectorIndex,
+        object_store: LocalObjectStore | S3ObjectStore,
+    ) -> None:
         self.settings = settings
         self.repository = repository
         self.llm = llm
         self.embedder = embedder
         self.chunk_index = chunk_index
+        self.object_store = object_store
 
     async def initialize(self) -> None:
         await self.chunk_index.initialize()
 
-    def extract_text(self, file_path: Path) -> str:
-        if file_path.suffix.lower() != ".pdf":
-            return file_path.read_text(errors="ignore")
+    def extract_text_from_bytes(self, content: bytes, suffix: str) -> str:
+        if suffix.lower() != ".pdf":
+            return content.decode("utf-8", errors="ignore")
         try:
-            reader = PdfReader(str(file_path))
+            reader = PdfReader(io.BytesIO(content))
             return "\n".join(page.extract_text() or "" for page in reader.pages)
         except (PdfReadError, PdfStreamError):
-            return file_path.read_text(errors="ignore")
+            return content.decode("utf-8", errors="ignore")
 
     def chunk_text(self, canonical_id: str, text: str) -> list[ChunkRecord]:
         tokens = text.split()
@@ -411,17 +501,29 @@ class RagIndexService:
         return chunks
 
     async def index_download(self, result: DownloadResult) -> DownloadResult:
-        file_path = Path(result.path)
         if str(result.path).startswith("s3://"):
-            return result
-        text = self.extract_text(file_path)
-        extracted_path = file_path.with_suffix(".txt")
-        extracted_path.write_text(text)
+            relative_path = self._relative_storage_path(result.path)
+            suffix = Path(relative_path).suffix
+            content = await self.object_store.read_bytes(relative_path)
+            text = self.extract_text_from_bytes(content, suffix)
+            extracted_relative_path = str(Path(relative_path).with_suffix(".txt"))
+            extracted_path = await self.object_store.put_bytes(extracted_relative_path, text.encode("utf-8"))
+        else:
+            file_path = Path(result.path)
+            text = self.extract_text_from_bytes(file_path.read_bytes(), file_path.suffix)
+            extracted_path = file_path.with_suffix(".txt")
+            extracted_path.write_text(text)
         chunks = self.chunk_text(result.canonical_id, text)
         embeddings = await self.embedder.embed_texts([chunk.text for chunk in chunks])
         await self.chunk_index.replace_chunks(result.canonical_id, chunks, embeddings)
         result.extracted_text_path = str(extracted_path)
         return result
+
+    def _relative_storage_path(self, path: str) -> str:
+        prefix = f"s3://{self.settings.s3_bucket}/"
+        if path.startswith(prefix):
+            return path[len(prefix):]
+        return path.split("/", 3)[-1]
 
     async def query(self, question: str, collections: Sequence[str] | None = None, limit: int = 6) -> RagResponse:
         query_embedding = (await self.embedder.embed_texts([question]))[0]
@@ -598,10 +700,10 @@ class AnalystService:
         self.llm = LiteLLMService(settings)
         self.embedder = EmbeddingService(settings)
         self.chunk_index = PostgresVectorIndex(settings) if settings.postgres_dsn else LocalChunkIndex(settings)
-        self.rag = RagIndexService(settings, self.repository, self.llm, self.embedder, self.chunk_index)
+        self.rag = RagIndexService(settings, self.repository, self.llm, self.embedder, self.chunk_index, self.downloads.object_store)
         self.recommendations = RecommendationService(self.graph_store, self.repository)
         self.openalex_bulk = OpenAlexBulkIngester(settings, self.client, providers[1], self.repository, self.graph_store)
-        self.arxiv_bulk = ArxivBulkIngester(settings, settings.storage_root)
+        self.arxiv_bulk = ArxivBulkIngester(settings, self.downloads.object_store)
         self.ingestion = IngestionService(settings, self.providers, self.graph_store, self.repository, arxiv_bulk=self.arxiv_bulk)
 
     async def initialize(self) -> None:

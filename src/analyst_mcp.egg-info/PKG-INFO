@@ -30,15 +30,22 @@ Requires-Dist: respx>=0.22.0; extra == "dev"
 
 Python MCP server for academic and intelligence analyst research workflows.
 
+Additional usage docs:
+
+- [Graph Usage Guide](docs/graph_usage.md)
+- [Operations Guide](docs/operations.md)
+- [AWS EC2 Manifest Runbook](docs/aws_ec2_manifest_runbook.md)
+
 ## What is implemented
 - Streamable HTTP MCP endpoint mounted at `/mcp`, suitable for MCP-aware clients and gateways.
 - API-key protection for MCP traffic with `Authorization: Bearer` or `x-api-key`.
 - Multi-source provider adapters for arXiv, OpenAlex, and Semantic Scholar.
 - Date-aware search responses that include the current local research date.
+- A `collect_articles` workflow that searches first, then selectively stores only matched article files.
 - Download pipeline that stores papers by provider/source id and indexes extracted text for RAG.
 - Knowledge-graph abstraction with Neo4j support and an in-memory fallback for development/tests.
 - Recommendation flow based on graph topics and citation-weighted candidate scoring.
-- Daily sync CLI and Docker Compose stack with Postgres, Neo4j, Redis, and MinIO.
+- Daily sync that refreshes arXiv `src`/`pdf` manifests and recent arXiv/OpenAlex metadata windows.
 - Tar selective extraction helper for arXiv bulk archives.
 
 ## Quick start
@@ -58,6 +65,20 @@ curl http://localhost:8000/providers
 
 4. Connect an MCP client to `http://localhost:8000/mcp` and send the API key.
 
+## Recommended Operating Mode
+
+This repo is now optimized for:
+
+- selective article and PDF storage
+- full arXiv manifest awareness
+- daily recent metadata sync from arXiv and OpenAlex
+- on-demand arXiv bulk extraction for specific identifiers
+
+If that is your target, use:
+
+- [Operations Guide](docs/operations.md)
+- [AWS EC2 Manifest Runbook](docs/aws_ec2_manifest_runbook.md)
+
 ## Local commands
 Install locally:
 
@@ -74,7 +95,13 @@ analyst-mcp serve
 Run one sync pass:
 
 ```bash
-analyst-mcp sync --sources arxiv,openalex,semantic_scholar
+analyst-mcp sync --sources arxiv,openalex
+```
+
+Search and selectively collect matching articles:
+
+```bash
+analyst-mcp collect-articles "autonomous UAS OR embodied AI" --sources arxiv,openalex --date-from 2025-03-07 --limit 25
 ```
 
 Estimate bootstrap capacity:
@@ -96,6 +123,12 @@ analyst-mcp bootstrap-arxiv --kind src --max-archives 10
 analyst-mcp fetch-arxiv-members 2401.01234 2401.05678 --kind src
 ```
 
+Selective collection workflow:
+
+```bash
+analyst-mcp collect-articles "autonomous UAS OR embodied AI" --sources arxiv,openalex --date-from 2025-03-07 --limit 25
+```
+
 Run tests:
 
 ```bash
@@ -104,6 +137,7 @@ pytest
 
 ## MCP tools
 - `search_literature(query, sources, date_from, date_to, limit)`
+- `collect_articles(query, sources, date_from, date_to, limit, preferred_formats)`
 - `get_paper(identifier, provider, include_graph)`
 - `download_articles(identifiers, preferred_formats)`
 - `graph_lookup(seed_ids, limit)`
@@ -125,8 +159,45 @@ pytest
 - OpenAlex: requests include the contact email and stay inside common-pool assumptions.
 - Semantic Scholar: requests use an API key when provided and keep a conservative per-second default until the deployment tier is known.
 
+## Selective Storage Workflow
+1. Use `search_literature` or `collect_articles` with a date window.
+2. Let the service persist only normalized metadata for search hits.
+3. Download PDFs/source files only for the selected hits.
+4. Use `rag_query` over the stored local corpus.
+
+Example:
+
+```text
+Give me all articles related to autonomous UAS or embodied AI in the last year.
+```
+
+For MCP clients, the corresponding tool call is:
+
+```json
+{
+  "query": "autonomous UAS OR embodied AI",
+  "sources": ["arxiv", "openalex"],
+  "date_from": "2025-03-07",
+  "limit": 25,
+  "preferred_formats": ["pdf"]
+}
+```
+
 ## Current limitations
 - The vector retrieval path uses Postgres/pgvector when `ANALYST_MCP_POSTGRES_DSN` is configured and falls back to local JSONL in no-database test/dev mode.
 - The OpenAlex bulk ingester currently targets `works`, which is enough to build paper, author, topic, and citation edges but does not yet import the separate author/source/institution snapshots as first-class entities.
 - arXiv bulk support currently indexes the official archive manifests and extracts targeted members from tar files; it does not yet maintain a fully normalized historical metadata mirror.
 - OCR is intentionally deferred; born-digital PDFs and text artifacts are the supported inputs in this version.
+
+## AWS Notes
+
+For AWS EC2 deployment inside your VPC:
+
+- keep `5432`, `6379`, `9000`, and `9001` private
+- expose `8000` only to trusted clients
+- expose `7474` and `7687` only to your admin IP if needed
+- configure AWS credentials so arXiv requester-pays S3 manifest access works
+
+Use the full runbook here:
+
+- [AWS EC2 Manifest Runbook](docs/aws_ec2_manifest_runbook.md)
