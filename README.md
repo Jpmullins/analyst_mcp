@@ -5,6 +5,8 @@ Python MCP server for academic and intelligence analyst research workflows.
 Additional usage docs:
 
 - [Graph Usage Guide](docs/graph_usage.md)
+- [Operations Guide](docs/operations.md)
+- [AWS EC2 Manifest Runbook](docs/aws_ec2_manifest_runbook.md)
 
 ## What is implemented
 - Streamable HTTP MCP endpoint mounted at `/mcp`, suitable for MCP-aware clients and gateways.
@@ -34,6 +36,20 @@ curl http://localhost:8000/providers
 ```
 
 4. Connect an MCP client to `http://localhost:8000/mcp` and send the API key.
+
+## Recommended Operating Mode
+
+This repo is now optimized for:
+
+- selective article and PDF storage
+- full arXiv manifest awareness
+- daily recent metadata sync from arXiv and OpenAlex
+- on-demand arXiv bulk extraction for specific identifiers
+
+If that is your target, use:
+
+- [Operations Guide](docs/operations.md)
+- [AWS EC2 Manifest Runbook](docs/aws_ec2_manifest_runbook.md)
 
 ## Local commands
 Install locally:
@@ -77,6 +93,12 @@ Index arXiv archive manifests and fetch specific source members:
 ```bash
 analyst-mcp bootstrap-arxiv --kind src --max-archives 10
 analyst-mcp fetch-arxiv-members 2401.01234 2401.05678 --kind src
+```
+
+Selective collection workflow:
+
+```bash
+analyst-mcp collect-articles "autonomous UAS OR embodied AI" --sources arxiv,openalex --date-from 2025-03-07 --limit 25
 ```
 
 Run tests:
@@ -138,3 +160,16 @@ For MCP clients, the corresponding tool call is:
 - The OpenAlex bulk ingester currently targets `works`, which is enough to build paper, author, topic, and citation edges but does not yet import the separate author/source/institution snapshots as first-class entities.
 - arXiv bulk support currently indexes the official archive manifests and extracts targeted members from tar files; it does not yet maintain a fully normalized historical metadata mirror.
 - OCR is intentionally deferred; born-digital PDFs and text artifacts are the supported inputs in this version.
+
+## AWS Notes
+
+For AWS EC2 deployment inside your VPC:
+
+- keep `5432`, `6379`, `9000`, and `9001` private
+- expose `8000` only to trusted clients
+- expose `7474` and `7687` only to your admin IP if needed
+- configure AWS credentials so arXiv requester-pays S3 manifest access works
+
+Use the full runbook here:
+
+- [AWS EC2 Manifest Runbook](docs/aws_ec2_manifest_runbook.md)
