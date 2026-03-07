@@ -54,6 +54,14 @@ class DownloadResult(BaseModel):
     extracted_text_path: str | None = None
 
 
+class CollectionResponse(BaseModel):
+    query: str
+    current_date: str
+    searched: int
+    downloaded: list[DownloadResult]
+    skipped_ids: list[str] = Field(default_factory=list)
+
+
 class GraphNode(BaseModel):
     node_id: str
     label: str

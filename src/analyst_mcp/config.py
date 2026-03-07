@@ -53,6 +53,8 @@ class Settings(BaseSettings):
     chunk_overlap: int = 200
     embedding_dimensions: int = Field(default=384, ge=8)
     scheduler_interval_seconds: int = Field(default=86_400, ge=60)
+    daily_sync_lookback_days: int = Field(default=2, ge=1)
+    daily_sync_result_limit: int = Field(default=1000, ge=1, le=10000)
     bootstrap_disk_multiplier: float = Field(default=1.5, ge=1.0)
     bootstrap_memory_floor_gb: int = Field(default=32, ge=1)
     arxiv_bucket: str = "arxiv"

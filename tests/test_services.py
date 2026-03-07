@@ -82,6 +82,55 @@ async def test_download_and_index_pdf(tmp_path: Path, monkeypatch: pytest.Monkey
     assert await service.chunk_index.read_chunks()
 
 
+@pytest.mark.asyncio
+@respx.mock
+async def test_collect_articles_searches_then_downloads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANALYST_MCP_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("ANALYST_MCP_STORAGE_ROOT", str(tmp_path / "articles"))
+    monkeypatch.setenv("ANALYST_MCP_INDEX_ROOT", str(tmp_path / "indexes"))
+    monkeypatch.setenv("ANALYST_MCP_RAW_ROOT", str(tmp_path / "raw"))
+    service = AnalystService(Settings())
+    respx.get("https://api.openalex.org/works").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "meta": {"next_cursor": None},
+                "results": [
+                    {
+                        "id": "https://openalex.org/W1",
+                        "doi": "https://doi.org/10.1000/test",
+                        "display_name": "Embodied AI Systems",
+                        "publication_date": "2025-08-11",
+                        "authorships": [],
+                        "concepts": [{"display_name": "Embodied AI"}],
+                        "cited_by_count": 2,
+                        "referenced_works_count": 1,
+                        "open_access": {"is_oa": True, "oa_url": "https://example.org/embodied.pdf"},
+                        "referenced_works": ["https://openalex.org/W2"],
+                    }
+                ],
+            },
+        )
+    )
+    respx.get("https://example.org/embodied.pdf").mock(
+        return_value=httpx.Response(200, content=b"embodied ai uas text", headers={"content-type": "text/plain"})
+    )
+    try:
+        result = await service.collect_articles(
+            query="embodied ai",
+            sources=["openalex"],
+            date_from="2025-01-01",
+            date_to="2025-12-31",
+            limit=5,
+            preferred_formats=["pdf"],
+        )
+    finally:
+        await service.close()
+    assert result.searched == 1
+    assert len(result.downloaded) == 1
+    assert result.skipped_ids == []
+
+
 def test_extract_tar_member(tmp_path: Path) -> None:
     archive_path = tmp_path / "sample.tar"
     with tarfile.open(archive_path, "w") as archive:

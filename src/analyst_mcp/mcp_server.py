@@ -22,6 +22,17 @@ def build_mcp_server(service: AnalystService) -> FastMCP:
     ) -> dict:
         return (await service.search_literature(query, sources, date_from, date_to, limit)).model_dump(mode="json")
 
+    @mcp.tool(description="Search providers, then download and index the matched articles for local analysis.")
+    async def collect_articles(
+        query: Annotated[str, Field(description="Natural language search query")],
+        sources: Annotated[list[str] | None, Field(description="Subset of providers to search")] = None,
+        date_from: Annotated[str | None, Field(description="Inclusive YYYY-MM-DD lower bound")] = None,
+        date_to: Annotated[str | None, Field(description="Inclusive YYYY-MM-DD upper bound")] = None,
+        limit: Annotated[int, Field(description="Maximum papers to search and attempt to collect", ge=1, le=50)] = 10,
+        preferred_formats: Annotated[list[str], Field(description="Preferred artifact order such as ['pdf']")] = ["pdf"],
+    ) -> dict:
+        return (await service.collect_articles(query, sources, date_from, date_to, limit, preferred_formats)).model_dump(mode="json")
+
     @mcp.tool(description="Get a normalized paper record by canonical id or source id.")
     async def get_paper(
         identifier: Annotated[str, Field(description="Canonical paper id or provider-specific id")],

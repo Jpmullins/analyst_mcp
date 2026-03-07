@@ -6,7 +6,7 @@ import json
 import math
 import shutil
 from collections import Counter, defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 from uuid import uuid4
@@ -20,7 +20,7 @@ from pypdf.errors import PdfReadError, PdfStreamError
 
 from .bulk_ingest import ArxivBulkIngester, OpenAlexBulkIngester
 from .config import Settings
-from .models import CapacityEstimate, ChunkRecord, DownloadResult, GraphEdge, GraphLookupResponse, GraphNode, IngestStatus, JobRecord, PaperRecord, RagResponse, Recommendation, RecommendationResponse, SearchResponse
+from .models import CapacityEstimate, ChunkRecord, CollectionResponse, DownloadResult, GraphEdge, GraphLookupResponse, GraphNode, IngestStatus, JobRecord, PaperRecord, RagResponse, Recommendation, RecommendationResponse, SearchResponse
 from .paper_store import LocalPaperStore, PostgresPaperStore
 from .providers import ArxivProvider, OpenAlexProvider, ProviderRegistry, SemanticScholarProvider
 from .vector_index import EmbeddingService, LocalChunkIndex, PostgresVectorIndex
@@ -447,11 +447,19 @@ class RecommendationService:
 
 
 class IngestionService:
-    def __init__(self, settings: Settings, providers: ProviderRegistry, graph_store: GraphStore, repository: ArticleRepository) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        providers: ProviderRegistry,
+        graph_store: GraphStore,
+        repository: ArticleRepository,
+        arxiv_bulk: ArxivBulkIngester | None = None,
+    ) -> None:
         self.settings = settings
         self.providers = providers
         self.graph_store = graph_store
         self.repository = repository
+        self.arxiv_bulk = arxiv_bulk
         self._jobs: dict[str, JobRecord] = {}
         self._status: dict[str, IngestStatus] = {provider: IngestStatus(provider=provider, status="idle") for provider in providers.provider_names()}
 
@@ -477,18 +485,25 @@ class IngestionService:
         self._jobs[job.job_id] = job
         self._status[provider_name] = IngestStatus(provider=provider_name, status="running", last_run_at=datetime.now(UTC))
         try:
-            papers = await self.providers.search_all(query="machine learning", limit=5, sources=[provider_name])
-            for paper in papers:
-                await self.repository.save_paper(paper)
-                await self.graph_store.upsert_paper(paper)
-                await self.graph_store.add_related(paper)
+            if provider_name == "arxiv":
+                count, detail = await self._sync_arxiv_daily()
+            elif provider_name == "openalex":
+                count, detail = await self._sync_openalex_daily()
+            elif provider_name == "semantic_scholar":
+                if not self.settings.semantic_scholar_api_key:
+                    count, detail = 0, "skipped: semantic scholar api key not configured"
+                else:
+                    count, detail = 0, "skipped: daily semantic scholar sync is not implemented"
+            else:
+                raise ValueError(f"unknown provider: {provider_name}")
             job.status = "completed"
+            job.detail = detail
             self._status[provider_name] = IngestStatus(
                 provider=provider_name,
                 status="completed",
                 last_run_at=datetime.now(UTC),
-                items_processed=len(papers),
-                detail=f"synced {len(papers)} records",
+                items_processed=count,
+                detail=detail,
             )
         except Exception as exc:
             job.status = "failed"
@@ -498,13 +513,72 @@ class IngestionService:
         return job
 
     async def sync_many(self, sources: Sequence[str]) -> list[JobRecord]:
-        return await asyncio.gather(*(self.sync_provider(source) for source in sources))
+        results = await asyncio.gather(*(self.sync_provider(source) for source in sources), return_exceptions=True)
+        jobs: list[JobRecord] = []
+        for source, result in zip(sources, results, strict=True):
+            if isinstance(result, Exception):
+                job = JobRecord(
+                    job_id=str(uuid4()),
+                    provider=source,
+                    mode="daily",
+                    status="failed",
+                    detail=str(result),
+                )
+                self._jobs[job.job_id] = job
+                jobs.append(job)
+            else:
+                jobs.append(result)
+        return jobs
 
     def status(self, provider_name: str) -> IngestStatus:
         return self._status.get(provider_name, IngestStatus(provider=provider_name, status="idle"))
 
     def job(self, job_id: str) -> JobRecord | None:
         return self._jobs.get(job_id)
+
+    async def _sync_arxiv_daily(self) -> tuple[int, str]:
+        provider = self.providers.providers["arxiv"]
+        date_to = datetime.now(self.settings.tzinfo).date()
+        date_from = date_to - timedelta(days=self.settings.daily_sync_lookback_days)
+        manifest_results: list[str] = []
+        if self.arxiv_bulk and self.settings.aws_access_key_id and self.settings.aws_secret_access_key:
+            for kind in ("src", "pdf"):
+                result = await self.arxiv_bulk.bootstrap_inventory(kind=kind)
+                manifest_results.append(f"{kind}:{result['archives_indexed']}")
+        else:
+            manifest_results.append("manifests skipped: aws creds not configured")
+        papers = await provider.list_recent(
+            limit=self.settings.daily_sync_result_limit,
+            date_from=date_from.isoformat(),
+            date_to=date_to.isoformat(),
+        )
+        await self._persist_papers(papers, add_citations=False)
+        detail = f"arxiv api records={len(papers)}; " + ", ".join(manifest_results)
+        return len(papers), detail
+
+    async def _sync_openalex_daily(self) -> tuple[int, str]:
+        provider = self.providers.providers["openalex"]
+        date_to = datetime.now(self.settings.tzinfo).date()
+        date_from = date_to - timedelta(days=self.settings.daily_sync_lookback_days)
+        papers = await provider.list_recent(
+            limit=self.settings.daily_sync_result_limit,
+            date_from=date_from.isoformat(),
+            date_to=date_to.isoformat(),
+        )
+        await self._persist_papers(papers, add_citations=True)
+        detail = f"openalex recent records={len(papers)} window={date_from.isoformat()}..{date_to.isoformat()}"
+        return len(papers), detail
+
+    async def _persist_papers(self, papers: Sequence[PaperRecord], add_citations: bool) -> None:
+        if not papers:
+            return
+        await self.repository.save_papers(papers)
+        for paper in papers:
+            await self.graph_store.upsert_paper(paper)
+            await self.graph_store.add_related(paper)
+            if add_citations:
+                references = [ref.rsplit("/", 1)[-1] for ref in (paper.raw.get("referenced_works") or []) if ref]
+                await self.graph_store.add_citation_edges(paper, references, provider="openalex")
 
 
 class AnalystService:
@@ -526,9 +600,9 @@ class AnalystService:
         self.chunk_index = PostgresVectorIndex(settings) if settings.postgres_dsn else LocalChunkIndex(settings)
         self.rag = RagIndexService(settings, self.repository, self.llm, self.embedder, self.chunk_index)
         self.recommendations = RecommendationService(self.graph_store, self.repository)
-        self.ingestion = IngestionService(settings, self.providers, self.graph_store, self.repository)
         self.openalex_bulk = OpenAlexBulkIngester(settings, self.client, providers[1], self.repository, self.graph_store)
         self.arxiv_bulk = ArxivBulkIngester(settings, settings.storage_root)
+        self.ingestion = IngestionService(settings, self.providers, self.graph_store, self.repository, arxiv_bulk=self.arxiv_bulk)
 
     async def initialize(self) -> None:
         await self.repository.initialize()
@@ -569,6 +643,33 @@ class AnalystService:
             download = await self.downloads.download_paper(paper, preferred_formats)
             results.append(await self.rag.index_download(download))
         return results
+
+    async def collect_articles(
+        self,
+        query: str,
+        sources: list[str] | None,
+        date_from: str | None,
+        date_to: str | None,
+        limit: int,
+        preferred_formats: Sequence[str],
+    ) -> CollectionResponse:
+        search = await self.search_literature(query=query, sources=sources, date_from=date_from, date_to=date_to, limit=limit)
+        downloaded: list[DownloadResult] = []
+        skipped_ids: list[str] = []
+        for paper in search.results:
+            try:
+                download = await self.downloads.download_paper(paper, preferred_formats)
+            except Exception:
+                skipped_ids.append(paper.canonical_id)
+                continue
+            downloaded.append(await self.rag.index_download(download))
+        return CollectionResponse(
+            query=query,
+            current_date=search.current_date,
+            searched=len(search.results),
+            downloaded=downloaded,
+            skipped_ids=skipped_ids,
+        )
 
     async def graph_lookup(self, seed_ids: Sequence[str], limit: int = 25) -> GraphLookupResponse:
         return await self.graph_store.neighborhood(seed_ids, limit=limit)

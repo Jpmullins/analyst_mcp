@@ -21,7 +21,7 @@ def serve() -> None:
 
 
 @app.command()
-def sync(sources: Annotated[str, typer.Option(help="Comma-separated provider names")] = "arxiv,openalex,semantic_scholar") -> None:
+def sync(sources: Annotated[str, typer.Option(help="Comma-separated provider names")] = "arxiv,openalex") -> None:
     """Run one ingestion pass."""
 
     async def runner() -> None:
@@ -38,7 +38,7 @@ def sync(sources: Annotated[str, typer.Option(help="Comma-separated provider nam
 @app.command()
 def schedule(
     interval_seconds: Annotated[int, typer.Option(help="Polling interval in seconds")] = 86_400,
-    sources: Annotated[str, typer.Option(help="Comma-separated provider names")] = "arxiv,openalex,semantic_scholar",
+    sources: Annotated[str, typer.Option(help="Comma-separated provider names")] = "arxiv,openalex",
 ) -> None:
     """Run recurring provider syncs."""
 
@@ -50,6 +50,36 @@ def schedule(
             while True:
                 await service.ingestion.sync_many(selected)
                 await asyncio.sleep(interval_seconds)
+        finally:
+            await service.close()
+
+    asyncio.run(runner())
+
+
+@app.command("collect-articles")
+def collect_articles(
+    query: Annotated[str, typer.Argument(help="Natural language search query")],
+    sources: Annotated[str, typer.Option(help="Comma-separated provider names")] = "arxiv,openalex",
+    date_from: Annotated[str | None, typer.Option(help="Inclusive YYYY-MM-DD lower bound")] = None,
+    date_to: Annotated[str | None, typer.Option(help="Inclusive YYYY-MM-DD upper bound")] = None,
+    limit: Annotated[int, typer.Option(help="Maximum papers to search and collect")] = 10,
+    preferred_formats: Annotated[str, typer.Option(help="Comma-separated artifact preferences")] = "pdf",
+) -> None:
+    """Search providers, then download and index the matched articles."""
+
+    async def runner() -> None:
+        service = AnalystService(Settings())
+        try:
+            await service.initialize()
+            result = await service.collect_articles(
+                query=query,
+                sources=[source.strip() for source in sources.split(",") if source.strip()],
+                date_from=date_from,
+                date_to=date_to,
+                limit=limit,
+                preferred_formats=[value.strip() for value in preferred_formats.split(",") if value.strip()],
+            )
+            typer.echo(result.model_dump_json(indent=2))
         finally:
             await service.close()
 

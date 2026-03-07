@@ -2,15 +2,20 @@
 
 Python MCP server for academic and intelligence analyst research workflows.
 
+Additional usage docs:
+
+- [Graph Usage Guide](docs/graph_usage.md)
+
 ## What is implemented
 - Streamable HTTP MCP endpoint mounted at `/mcp`, suitable for MCP-aware clients and gateways.
 - API-key protection for MCP traffic with `Authorization: Bearer` or `x-api-key`.
 - Multi-source provider adapters for arXiv, OpenAlex, and Semantic Scholar.
 - Date-aware search responses that include the current local research date.
+- A `collect_articles` workflow that searches first, then selectively stores only matched article files.
 - Download pipeline that stores papers by provider/source id and indexes extracted text for RAG.
 - Knowledge-graph abstraction with Neo4j support and an in-memory fallback for development/tests.
 - Recommendation flow based on graph topics and citation-weighted candidate scoring.
-- Daily sync CLI and Docker Compose stack with Postgres, Neo4j, Redis, and MinIO.
+- Daily sync that refreshes arXiv `src`/`pdf` manifests and recent arXiv/OpenAlex metadata windows.
 - Tar selective extraction helper for arXiv bulk archives.
 
 ## Quick start
@@ -46,7 +51,13 @@ analyst-mcp serve
 Run one sync pass:
 
 ```bash
-analyst-mcp sync --sources arxiv,openalex,semantic_scholar
+analyst-mcp sync --sources arxiv,openalex
+```
+
+Search and selectively collect matching articles:
+
+```bash
+analyst-mcp collect-articles "autonomous UAS OR embodied AI" --sources arxiv,openalex --date-from 2025-03-07 --limit 25
 ```
 
 Estimate bootstrap capacity:
@@ -76,6 +87,7 @@ pytest
 
 ## MCP tools
 - `search_literature(query, sources, date_from, date_to, limit)`
+- `collect_articles(query, sources, date_from, date_to, limit, preferred_formats)`
 - `get_paper(identifier, provider, include_graph)`
 - `download_articles(identifiers, preferred_formats)`
 - `graph_lookup(seed_ids, limit)`
@@ -96,6 +108,30 @@ pytest
 - arXiv: the implementation enforces a conservative `1 request / 3 seconds` limiter and is designed to prefer bulk/OAI-style workflows for large syncs.
 - OpenAlex: requests include the contact email and stay inside common-pool assumptions.
 - Semantic Scholar: requests use an API key when provided and keep a conservative per-second default until the deployment tier is known.
+
+## Selective Storage Workflow
+1. Use `search_literature` or `collect_articles` with a date window.
+2. Let the service persist only normalized metadata for search hits.
+3. Download PDFs/source files only for the selected hits.
+4. Use `rag_query` over the stored local corpus.
+
+Example:
+
+```text
+Give me all articles related to autonomous UAS or embodied AI in the last year.
+```
+
+For MCP clients, the corresponding tool call is:
+
+```json
+{
+  "query": "autonomous UAS OR embodied AI",
+  "sources": ["arxiv", "openalex"],
+  "date_from": "2025-03-07",
+  "limit": 25,
+  "preferred_formats": ["pdf"]
+}
+```
 
 ## Current limitations
 - The vector retrieval path uses Postgres/pgvector when `ANALYST_MCP_POSTGRES_DSN` is configured and falls back to local JSONL in no-database test/dev mode.

@@ -5,7 +5,7 @@ import hashlib
 import tarfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Iterable
@@ -95,7 +95,7 @@ class ArxivProvider(BaseProvider):
 
     async def search(self, query: str, limit: int, date_from: str | None = None, date_to: str | None = None) -> list[PaperRecord]:
         params = {
-            "search_query": f"all:{query}",
+            "search_query": self._compose_query(query=query, date_from=date_from, date_to=date_to),
             "start": 0,
             "max_results": min(limit, 50),
             "sortBy": "lastUpdatedDate",
@@ -109,6 +109,47 @@ class ArxivProvider(BaseProvider):
         payload = await self._get_text(self.settings.arxiv_base_url, params=params, headers={"User-Agent": self.settings.user_agent()})
         records = self._parse_feed(payload)
         return records[0] if records else None
+
+    async def list_recent(self, limit: int, date_from: str, date_to: str | None = None) -> list[PaperRecord]:
+        records: list[PaperRecord] = []
+        start = 0
+        page_size = min(100, limit)
+        while len(records) < limit:
+            batch_size = min(page_size, limit - len(records))
+            params = {
+                "search_query": self._compose_query(query=None, date_from=date_from, date_to=date_to),
+                "start": start,
+                "max_results": batch_size,
+                "sortBy": "lastUpdatedDate",
+                "sortOrder": "descending",
+            }
+            payload = await self._get_text(self.settings.arxiv_base_url, params=params, headers={"User-Agent": self.settings.user_agent()})
+            batch = self._parse_feed(payload)
+            if not batch:
+                break
+            records.extend(batch)
+            if len(batch) < batch_size:
+                break
+            start += len(batch)
+        return records[:limit]
+
+    def _compose_query(self, query: str | None, date_from: str | None, date_to: str | None) -> str:
+        parts: list[str] = []
+        if query:
+            parts.append(f"all:{query}")
+        if date_from or date_to:
+            start = self._format_arxiv_range_bound(date_from, end=False) if date_from else "000000000000"
+            end = self._format_arxiv_range_bound(date_to, end=True) if date_to else "999912312359"
+            parts.append(f"lastUpdatedDate:[{start} TO {end}]")
+        return " AND ".join(parts) if parts else "all:*"
+
+    @staticmethod
+    def _format_arxiv_range_bound(value: str, end: bool) -> str:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00")) if "T" in value else datetime.combine(
+            date.fromisoformat(value),
+            datetime.max.time() if end else datetime.min.time(),
+        )
+        return parsed.strftime("%Y%m%d%H%M")
 
     def _parse_feed(self, xml_text: str) -> list[PaperRecord]:
         namespace = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
@@ -160,23 +201,52 @@ class OpenAlexProvider(BaseProvider):
         return params
 
     async def search(self, query: str, limit: int, date_from: str | None = None, date_to: str | None = None) -> list[PaperRecord]:
+        return await self._list_works(limit=limit, query=query, date_from=date_from, date_to=date_to)
+
+    async def list_recent(self, limit: int, date_from: str, date_to: str | None = None) -> list[PaperRecord]:
+        try:
+            return await self._list_works(limit=limit, query=None, date_from=date_from, date_to=date_to, use_updated_window=True)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in {400, 401, 403}:
+                raise
+        return await self._list_works(limit=limit, query=None, date_from=date_from, date_to=date_to, use_updated_window=False)
+
+    async def _list_works(
+        self,
+        limit: int,
+        query: str | None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        use_updated_window: bool = False,
+    ) -> list[PaperRecord]:
         filter_parts: list[str] = []
+        date_prefix = "updated" if use_updated_window else "publication"
         if date_from:
-            filter_parts.append(f"from_publication_date:{date_from}")
+            filter_parts.append(f"from_{date_prefix}_date:{date_from}")
         if date_to:
-            filter_parts.append(f"to_publication_date:{date_to}")
-        params = self._params({
-            "search": query,
-            "per-page": min(limit, 50),
-        })
-        if filter_parts:
-            params["filter"] = ",".join(filter_parts)
-        payload = await self._get_json(
-            f"{self.settings.openalex_base_url}/works",
-            params=params,
-            headers={"User-Agent": self.settings.user_agent()},
-        )
-        return [self._normalize_work(work) for work in payload.get("results", [])]
+            filter_parts.append(f"to_{date_prefix}_date:{date_to}")
+        works: list[PaperRecord] = []
+        cursor = "*"
+        while len(works) < limit and cursor:
+            params = self._params({
+                "per-page": min(200, limit - len(works)),
+                "cursor": cursor,
+            })
+            if query:
+                params["search"] = query
+            if filter_parts:
+                params["filter"] = ",".join(filter_parts)
+            payload = await self._get_json(
+                f"{self.settings.openalex_base_url}/works",
+                params=params,
+                headers={"User-Agent": self.settings.user_agent()},
+            )
+            batch = [self._normalize_work(work) for work in payload.get("results", [])]
+            if not batch:
+                break
+            works.extend(batch)
+            cursor = payload.get("meta", {}).get("next_cursor")
+        return works[:limit]
 
     async def get_paper(self, identifier: str) -> PaperRecord | None:
         payload = await self._get_json(
@@ -191,6 +261,8 @@ class OpenAlexProvider(BaseProvider):
         doi = str(work.get("doi") or "").replace("https://doi.org/", "") or None
         publication_date = work.get("publication_date")
         open_access = work.get("open_access") or {}
+        primary_location = work.get("primary_location") or {}
+        primary_source = primary_location.get("source") or {}
         authors = [Author(name=authorship.get("author", {}).get("display_name", ""), affiliation=", ".join(inst.get("display_name", "") for inst in authorship.get("institutions", []))) for authorship in work.get("authorships", []) if authorship.get("author")]
         concepts = [concept.get("display_name", "") for concept in work.get("concepts", []) if concept.get("display_name")]
         return PaperRecord(
@@ -206,7 +278,7 @@ class OpenAlexProvider(BaseProvider):
             topics=concepts,
             citation_count=work.get("cited_by_count"),
             reference_count=work.get("referenced_works_count"),
-            venue=(work.get("primary_location") or {}).get("source", {}).get("display_name"),
+            venue=primary_source.get("display_name"),
             url=work.get("id"),
             pdf_url=(open_access.get("oa_url") if open_access.get("is_oa") else None),
             source_urls=[url for url in [work.get("id"), open_access.get("oa_url")] if url],
