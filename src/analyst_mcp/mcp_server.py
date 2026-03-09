@@ -30,8 +30,9 @@ def build_mcp_server(service: AnalystService) -> FastMCP:
         date_to: Annotated[str | None, Field(description="Inclusive YYYY-MM-DD upper bound")] = None,
         limit: Annotated[int, Field(description="Maximum papers to search and attempt to collect", ge=1, le=50)] = 10,
         preferred_formats: Annotated[list[str], Field(description="Preferred artifact order such as ['pdf']")] = ["pdf"],
+        collection_name: Annotated[str | None, Field(description="Optional destination collection name")] = None,
     ) -> dict:
-        return (await service.collect_articles(query, sources, date_from, date_to, limit, preferred_formats)).model_dump(mode="json")
+        return (await service.collect_articles(query, sources, date_from, date_to, limit, preferred_formats, collection_name=collection_name)).model_dump(mode="json")
 
     @mcp.tool(description="Get a normalized paper record by canonical id or source id.")
     async def get_paper(
@@ -65,6 +66,62 @@ def build_mcp_server(service: AnalystService) -> FastMCP:
         provider: Annotated[str | None, Field(description="Optional provider hint")] = None,
     ) -> list[dict]:
         return [artifact.model_dump(mode="json") for artifact in await service.list_artifacts(identifier, provider=provider)]
+
+    @mcp.tool(description="List the named paper collections available for reuse with RAG and collection management.")
+    async def list_collections() -> list[dict]:
+        return [collection.model_dump(mode="json") for collection in await service.list_collections()]
+
+    @mcp.tool(description="Create or update a named collection of papers.")
+    async def create_collection(
+        name: Annotated[str, Field(description="Collection name")],
+        description: Annotated[str | None, Field(description="Optional collection description")] = None,
+        default_sources: Annotated[list[str] | None, Field(description="Default providers for this collection")] = None,
+    ) -> dict:
+        return (await service.create_collection(name, description=description, default_sources=default_sources)).model_dump(mode="json")
+
+    @mcp.tool(description="Get collection counts, sample papers, and artifact availability.")
+    async def get_collection(
+        name: Annotated[str, Field(description="Collection name")],
+        limit: Annotated[int, Field(description="Maximum papers to include", ge=1, le=100)] = 20,
+    ) -> dict:
+        detail = await service.list_collection_papers(name, limit=limit)
+        if detail is None:
+            return {"error": "collection_not_found", "name": name}
+        return detail.model_dump(mode="json")
+
+    @mcp.tool(description="Add papers to a named collection.")
+    async def add_papers_to_collection(
+        name: Annotated[str, Field(description="Collection name")],
+        identifiers: Annotated[list[str], Field(description="Canonical ids or provider/source ids")],
+        provider: Annotated[str | None, Field(description="Optional provider hint")] = None,
+    ) -> dict:
+        return (await service.add_papers_to_collection(name, identifiers, provider=provider)).model_dump(mode="json")
+
+    @mcp.tool(description="Remove papers from a named collection.")
+    async def remove_papers_from_collection(
+        name: Annotated[str, Field(description="Collection name")],
+        identifiers: Annotated[list[str], Field(description="Canonical ids or provider/source ids")],
+        provider: Annotated[str | None, Field(description="Optional provider hint")] = None,
+    ) -> dict:
+        return (await service.remove_papers_from_collection(name, identifiers, provider=provider)).model_dump(mode="json")
+
+    @mcp.tool(description="Search within a named collection.")
+    async def collection_search(
+        name: Annotated[str, Field(description="Collection name")],
+        query: Annotated[str, Field(description="Search query scoped to the collection")],
+        limit: Annotated[int, Field(description="Maximum papers to include", ge=1, le=50)] = 10,
+    ) -> dict:
+        detail = await service.collection_search(name, query=query, limit=limit)
+        if detail is None:
+            return {"error": "collection_not_found", "name": name}
+        return detail.model_dump(mode="json")
+
+    @mcp.tool(description="Collect/download artifacts for every paper in a named collection.")
+    async def collect_collection_artifacts(
+        name: Annotated[str, Field(description="Collection name")],
+        preferred_formats: Annotated[list[str], Field(description="Preferred artifact order such as ['pdf']")] = ["pdf"],
+    ) -> dict:
+        return (await service.collect_collection_artifacts(name, preferred_formats)).model_dump(mode="json")
 
     @mcp.tool(description="Traverse the academic knowledge graph around one or more seed papers.")
     async def graph_lookup(
@@ -122,6 +179,14 @@ def build_mcp_server(service: AnalystService) -> FastMCP:
                 rag_limit=rag_limit,
             )
         ).model_dump(mode="json")
+
+    @mcp.tool(description="Describe the MCP server capabilities, workflows, and collection model.")
+    async def describe_capabilities() -> dict:
+        return (await service.describe_capabilities()).model_dump(mode="json")
+
+    @mcp.tool(description="Check whether the configured local or S3 artifact store is reachable.")
+    async def storage_health() -> dict:
+        return (await service.storage_health()).model_dump(mode="json")
 
     @mcp.tool(description="Get ingestion status for a provider.")
     async def ingest_status(provider: Annotated[str, Field(description="Provider name")]) -> dict:

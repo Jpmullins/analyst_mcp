@@ -59,10 +59,38 @@ def create_app() -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=502, detail=_error_detail(exc)) from exc
 
+    @app.get("/api/capabilities")
+    async def get_capabilities():
+        try:
+            return await service.get_capabilities()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=_error_detail(exc)) from exc
+
+    @app.get("/api/collections")
+    async def get_collections():
+        try:
+            return (await service.get_collections()).model_dump(mode="json")
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=_error_detail(exc)) from exc
+
+    @app.post("/api/collections/{name}")
+    async def create_collection(name: str, description: str | None = None):
+        try:
+            return await service.create_collection(name, description=description)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=_error_detail(exc)) from exc
+
     @app.get("/api/papers/{canonical_id}")
     async def get_paper_detail(canonical_id: str):
         try:
             return await service.get_paper_detail(canonical_id)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=_error_detail(exc)) from exc
+
+    @app.post("/api/papers/{canonical_id}/download")
+    async def download_paper(canonical_id: str):
+        try:
+            return await service.download_paper(canonical_id)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=_error_detail(exc)) from exc
 

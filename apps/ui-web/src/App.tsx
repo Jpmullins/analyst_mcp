@@ -46,6 +46,26 @@ type UIConfig = {
   };
 };
 
+type CapabilityResponse = {
+  service_name: string;
+  current_date: string;
+  providers: string[];
+  mcp_tools: string[];
+  workflows: string[];
+  artifact_storage_backend: string;
+  artifact_storage_detail: string;
+};
+
+type CollectionSummary = {
+  name: string;
+  description?: string | null;
+  default_sources: string[];
+  paper_count: number;
+  chunk_count: number;
+  artifact_count: number;
+  has_local_artifacts: boolean;
+};
+
 type PaperDetail = {
   paper: {
     canonical_id: string;
@@ -62,11 +82,19 @@ type PaperDetail = {
     suffix: string;
     mime_type: string;
   }[];
+  external_links?: {
+    paper_url?: string | null;
+    pdf_url?: string | null;
+    source_urls?: string[];
+  };
+  has_local_artifacts?: boolean;
+  artifact_status?: "stored" | "external_only" | "none";
 };
 
 const INITIAL_ASSISTANT: ChatMessage = {
   role: "assistant",
-  content: "Configure the MCP server and LiteLLM backend in Settings, then ask for searches, reviews, scans, recommendations, or RAG-grounded answers.",
+  content:
+    "Ask for top papers, reviews, recommendations, collection stats, or grounded RAG. If you do not specify sources, I will ask whether to use arxiv, openalex, semantic_scholar, or one of your collections.",
 };
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
@@ -95,6 +123,10 @@ export default function App() {
   const [activePaper, setActivePaper] = useState<PaperDetail | null>(null);
   const [activeArtifact, setActiveArtifact] = useState<{ kind: string; suffix: string } | null>(null);
   const [readerTab, setReaderTab] = useState<"pdf" | "text">("pdf");
+  const [capabilities, setCapabilities] = useState<CapabilityResponse | null>(null);
+  const [collections, setCollections] = useState<CollectionSummary[]>([]);
+  const [collectionName, setCollectionName] = useState("");
+  const [collectionDescription, setCollectionDescription] = useState("");
 
   function selectArtifact(detail: PaperDetail, kind: "pdf" | "text") {
     const match = detail.artifacts.find((artifact) => artifact.kind === kind);
@@ -102,10 +134,22 @@ export default function App() {
     setActiveArtifact(match ? { kind, suffix: match.suffix } : null);
   }
 
+  async function loadConfig() {
+    const payload = await api<{ config: UIConfig }>("/api/config");
+    setConfig(payload.config);
+  }
+
+  async function refreshSidebar() {
+    const [capabilityPayload, collectionPayload] = await Promise.all([
+      api<CapabilityResponse>("/api/capabilities"),
+      api<{ collections: CollectionSummary[] }>("/api/collections"),
+    ]);
+    setCapabilities(capabilityPayload);
+    setCollections(collectionPayload.collections);
+  }
+
   useEffect(() => {
-    api<{ config: UIConfig }>("/api/config")
-      .then((payload) => setConfig(payload.config))
-      .catch((error) => setStatus(error.message));
+    Promise.all([loadConfig(), refreshSidebar()]).catch((error: Error) => setStatus(error.message));
   }, []);
 
   async function saveConfig(event: FormEvent<HTMLFormElement>) {
@@ -132,6 +176,7 @@ export default function App() {
     try {
       const payload = await api<{ detail: string }>(path, { method: "POST" });
       setStatus(payload.detail);
+      await refreshSidebar();
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "Connection test failed");
     }
@@ -154,6 +199,7 @@ export default function App() {
       });
       setTurns((current) => [...current, payload]);
       setMessages((current) => [...current, payload.assistant]);
+      await refreshSidebar();
       setStatus("Ready");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Unknown error";
@@ -187,12 +233,62 @@ export default function App() {
     }
   }
 
+  async function downloadActivePaper() {
+    if (!activePaper) {
+      return;
+    }
+    setStatus(`Collecting artifacts for ${activePaper.paper.title}`);
+    try {
+      await api(`/api/papers/${encodeURIComponent(activePaper.paper.canonical_id)}/download`, { method: "POST" });
+      await openPaper({
+        canonical_id: activePaper.paper.canonical_id,
+        title: activePaper.paper.title,
+        provider: activePaper.paper.provider,
+        source_id: activePaper.paper.source_id,
+      });
+      await refreshSidebar();
+      setStatus("Artifacts collected");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Failed to collect artifacts");
+    }
+  }
+
+  async function createCollection(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const name = collectionName.trim();
+    if (!name) {
+      return;
+    }
+    setStatus(`Creating collection ${name}`);
+    try {
+      const query = collectionDescription.trim() ? `?description=${encodeURIComponent(collectionDescription.trim())}` : "";
+      await api(`/api/collections/${encodeURIComponent(name)}${query}`, { method: "POST" });
+      setCollectionName("");
+      setCollectionDescription("");
+      await refreshSidebar();
+      setStatus("Collection saved");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Failed to create collection");
+    }
+  }
+
   function handleComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key !== "Enter" || event.shiftKey) {
       return;
     }
     event.preventDefault();
     void submitDraft();
+  }
+
+  function appendScopeHint(hint: string) {
+    setDraft((current) => (current ? `${current} ${hint}` : hint));
+  }
+
+  function openExternal(url: string | null | undefined) {
+    if (!url) {
+      return;
+    }
+    window.open(url, "_blank", "noopener,noreferrer");
   }
 
   return (
@@ -248,6 +344,59 @@ export default function App() {
             </form>
           ) : null}
 
+          <section className="insight-grid">
+            <article className="insight-card">
+              <header>
+                <p className="eyebrow">Capabilities</p>
+                <h2>{capabilities?.service_name || "Server overview"}</h2>
+              </header>
+              <p className="insight-text">
+                {capabilities
+                  ? `Providers: ${capabilities.providers.join(", ")}. Storage: ${capabilities.artifact_storage_backend}.`
+                  : "Load the MCP connection to inspect providers, tools, and storage health."}
+              </p>
+              {capabilities ? <p className="subtle">{capabilities.artifact_storage_detail}</p> : null}
+              {capabilities?.workflows.length ? (
+                <div className="chip-row">
+                  {capabilities.workflows.slice(0, 4).map((workflow) => (
+                    <span key={workflow} className="info-chip">{workflow}</span>
+                  ))}
+                </div>
+              ) : null}
+            </article>
+
+            <article className="insight-card">
+              <header>
+                <p className="eyebrow">Collections</p>
+                <h2>{collections.length} available</h2>
+              </header>
+              <form className="collection-form" onSubmit={createCollection}>
+                <input placeholder="New collection name" value={collectionName} onChange={(event) => setCollectionName(event.target.value)} />
+                <input placeholder="Description (optional)" value={collectionDescription} onChange={(event) => setCollectionDescription(event.target.value)} />
+                <button type="submit">Create</button>
+              </form>
+              <div className="collection-list">
+                {collections.length ? collections.map((collection) => (
+                  <button key={collection.name} type="button" className="collection-item ghost" onClick={() => appendScopeHint(`Use collection "${collection.name}".`)}>
+                    <strong>{collection.name}</strong>
+                    <span>{collection.paper_count} papers, {collection.chunk_count} chunks, {collection.artifact_count} artifacts</span>
+                  </button>
+                )) : <p className="subtle">No collections yet.</p>}
+              </div>
+            </article>
+          </section>
+
+          <div className="scope-row">
+            <button type="button" className="ghost" onClick={() => appendScopeHint("Use sources: arxiv.")}>arXiv</button>
+            <button type="button" className="ghost" onClick={() => appendScopeHint("Use sources: openalex.")}>OpenAlex</button>
+            <button type="button" className="ghost" onClick={() => appendScopeHint("Use sources: semantic_scholar.")}>Semantic Scholar</button>
+            {collections[0] ? (
+              <button type="button" className="ghost" onClick={() => appendScopeHint(`Use collection "${collections[0].name}".`)}>
+                Collection
+              </button>
+            ) : null}
+          </div>
+
           <section className="chat-log">
             {messages.map((message, index) => {
               const assistantMessageIndex = messages.slice(0, index + 1).filter((candidate) => candidate.role === "assistant").length - 1;
@@ -286,7 +435,7 @@ export default function App() {
               value={draft}
               onChange={(event) => setDraft(event.target.value)}
               onKeyDown={handleComposerKeyDown}
-              placeholder="Ask the agent to search, review, scan, recommend, or open documents through MCP."
+              placeholder="Ask for top papers, collection counts, literature reviews, recommendations, or collection-grounded RAG."
               rows={4}
             />
             <div className="button-row">
@@ -317,6 +466,7 @@ export default function App() {
               <div className="meta-block">
                 <span>{activePaper.paper.source_id}</span>
                 {activePaper.paper.published_at ? <span>{activePaper.paper.published_at.slice(0, 10)}</span> : null}
+                <span>{activePaper.artifact_status === "stored" ? "Stored locally" : activePaper.artifact_status === "external_only" ? "External-only" : "No artifact links"}</span>
               </div>
               <p className="abstract">{activePaper.paper.abstract || "No abstract available."}</p>
               <div className="button-row">
@@ -334,6 +484,21 @@ export default function App() {
                 >
                   Text
                 </button>
+                {!activePaper.has_local_artifacts ? (
+                  <button type="button" onClick={downloadActivePaper}>
+                    Collect Artifacts
+                  </button>
+                ) : null}
+                {activePaper.external_links?.pdf_url ? (
+                  <button type="button" className="ghost" onClick={() => openExternal(activePaper.external_links?.pdf_url)}>
+                    External PDF
+                  </button>
+                ) : null}
+                {activePaper.external_links?.paper_url ? (
+                  <button type="button" className="ghost" onClick={() => openExternal(activePaper.external_links?.paper_url)}>
+                    Paper Page
+                  </button>
+                ) : null}
               </div>
               <div className="reader">
                 {readerTab === "pdf" && activeArtifact?.kind === "pdf" ? (
@@ -348,7 +513,13 @@ export default function App() {
                     src={`/api/papers/${encodeURIComponent(activePaper.paper.canonical_id)}/artifact?kind=text&suffix=${encodeURIComponent(activeArtifact.suffix)}`}
                   />
                 ) : null}
-                {!activePaper.artifacts.length || activeArtifact === null ? <div className="empty-reader">No stored artifacts available for this paper yet.</div> : null}
+                {!activePaper.artifacts.length || activeArtifact === null ? (
+                  <div className="empty-reader">
+                    {activePaper.artifact_status === "external_only"
+                      ? "This paper has external links, but it has not been collected into local storage yet."
+                      : "No stored artifacts are available for this paper yet."}
+                  </div>
+                ) : null}
               </div>
             </div>
           </aside>

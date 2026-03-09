@@ -63,6 +63,57 @@ class CollectionResponse(BaseModel):
     skipped_ids: list[str] = Field(default_factory=list)
 
 
+class CollectionRecord(BaseModel):
+    name: str
+    description: str | None = None
+    default_sources: list[str] = Field(default_factory=list)
+    paper_ids: list[str] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class CollectionSummary(BaseModel):
+    name: str
+    description: str | None = None
+    default_sources: list[str] = Field(default_factory=list)
+    paper_count: int = 0
+    chunk_count: int = 0
+    artifact_count: int = 0
+    has_local_artifacts: bool = False
+    created_at: datetime
+    updated_at: datetime
+    sample_papers: list[PaperRecord] = Field(default_factory=list)
+
+
+class CollectionDetailResponse(BaseModel):
+    collection: CollectionSummary
+    papers: list[PaperRecord] = Field(default_factory=list)
+
+
+class CollectionMutationResponse(BaseModel):
+    collection: CollectionSummary
+    detail: str
+
+
+class CapabilityResponse(BaseModel):
+    service_name: str
+    current_date: str
+    providers: list[str] = Field(default_factory=list)
+    mcp_tools: list[str] = Field(default_factory=list)
+    workflows: list[str] = Field(default_factory=list)
+    collection_supported: bool = True
+    artifact_storage_backend: str
+    artifact_storage_detail: str
+
+
+class StorageHealthResponse(BaseModel):
+    ok: bool
+    backend: str
+    detail: str
+    bucket: str | None = None
+    sample_uri: str | None = None
+
+
 class GraphNode(BaseModel):
     node_id: str
     label: str
@@ -108,6 +159,7 @@ class RagResponse(BaseModel):
     answer: str
     supporting_chunks: list[ChunkRecord]
     current_date: str
+    collections_used: list[str] = Field(default_factory=list)
 
 
 class ArtifactRecord(BaseModel):
@@ -122,6 +174,8 @@ class PaperDetailResponse(BaseModel):
     paper: PaperRecord
     artifacts: list[ArtifactRecord] = Field(default_factory=list)
     external_links: dict[str, Any] = Field(default_factory=dict)
+    has_local_artifacts: bool = False
+    artifact_status: Literal["stored", "external_only", "none"] = "none"
     graph: GraphLookupResponse | None = None
 
 

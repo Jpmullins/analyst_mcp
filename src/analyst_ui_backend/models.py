@@ -44,3 +44,16 @@ class ConnectionTestResult(BaseModel):
 class ConfigResponse(BaseModel):
     config: UIBackendConfig
 
+
+class CollectionSummary(BaseModel):
+    name: str
+    description: str | None = None
+    default_sources: list[str] = Field(default_factory=list)
+    paper_count: int = 0
+    chunk_count: int = 0
+    artifact_count: int = 0
+    has_local_artifacts: bool = False
+
+
+class CollectionListResponse(BaseModel):
+    collections: list[CollectionSummary] = Field(default_factory=list)

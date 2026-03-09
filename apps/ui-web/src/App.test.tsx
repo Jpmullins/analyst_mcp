@@ -44,6 +44,30 @@ const BASE_CONFIG: UIConfig = {
   },
 };
 
+const BASE_CAPABILITIES = {
+  service_name: "analyst-mcp",
+  current_date: "2026-03-09",
+  providers: ["arxiv", "openalex", "semantic_scholar"],
+  mcp_tools: ["search_literature", "list_collections", "rag_query"],
+  workflows: ["Search providers", "Create named collections"],
+  artifact_storage_backend: "local",
+  artifact_storage_detail: "Local storage root is /tmp/articles.",
+};
+
+const BASE_COLLECTIONS = {
+  collections: [
+    {
+      name: "mission-logistics",
+      description: "Named set",
+      default_sources: ["openalex"],
+      paper_count: 2,
+      chunk_count: 5,
+      artifact_count: 1,
+      has_local_artifacts: true,
+    },
+  ],
+};
+
 type MockResponseShape = {
   ok: boolean;
   status: number;
@@ -73,6 +97,10 @@ async function renderApp() {
   await screen.findByText("Analyst UI");
 }
 
+function chatBox() {
+  return screen.getByPlaceholderText("Ask for top papers, collection counts, literature reviews, recommendations, or collection-grounded RAG.");
+}
+
 beforeEach(() => {
   vi.restoreAllMocks();
 });
@@ -89,6 +117,12 @@ describe("App", () => {
       fetchCalls.push({ path, init });
       if (path === "/api/config" && !init?.method) {
         return jsonResponse({ config: BASE_CONFIG });
+      }
+      if (path === "/api/capabilities") {
+        return jsonResponse(BASE_CAPABILITIES);
+      }
+      if (path === "/api/collections") {
+        return jsonResponse(BASE_COLLECTIONS);
       }
       if (path === "/api/config" && init?.method === "PUT") {
         return jsonResponse({ config: JSON.parse(init.body as string) });
@@ -118,6 +152,12 @@ describe("App", () => {
     installFetchMock((path, init) => {
       if (path === "/api/config" && !init?.method) {
         return jsonResponse({ config: BASE_CONFIG });
+      }
+      if (path === "/api/capabilities") {
+        return jsonResponse(BASE_CAPABILITIES);
+      }
+      if (path === "/api/collections") {
+        return jsonResponse(BASE_COLLECTIONS);
       }
       if (path === "/api/chat") {
         return jsonResponse(
@@ -153,7 +193,7 @@ describe("App", () => {
     });
 
     await renderApp();
-    await userEvent.type(screen.getByRole("textbox"), "Find recent embodied AI logistics work.");
+    await userEvent.type(chatBox(), "Find recent embodied AI logistics work.");
     await userEvent.click(screen.getByRole("button", { name: "Send" }));
 
     expect(await screen.findByText("I found a recent paper and attached it below.")).toBeInTheDocument();
@@ -164,13 +204,19 @@ describe("App", () => {
       if (path === "/api/config" && !init?.method) {
         return jsonResponse({ config: BASE_CONFIG });
       }
+      if (path === "/api/capabilities") {
+        return jsonResponse(BASE_CAPABILITIES);
+      }
+      if (path === "/api/collections") {
+        return jsonResponse(BASE_COLLECTIONS);
+      }
       if (path === "/api/chat") {
         return jsonResponse({ detail: "tool routing failed" }, 502);
       }
       throw new Error(`Unexpected request: ${path}`);
     });
 
-    await userEvent.type(screen.getByRole("textbox"), "Run the same search again.");
+    await userEvent.type(chatBox(), "Run the same search again.");
     await userEvent.click(screen.getByRole("button", { name: "Send" }));
 
     expect((await screen.findAllByText("tool routing failed")).length).toBeGreaterThanOrEqual(1);
@@ -181,6 +227,12 @@ describe("App", () => {
     installFetchMock((path, init) => {
       if (path === "/api/config" && !init?.method) {
         return jsonResponse({ config: BASE_CONFIG });
+      }
+      if (path === "/api/capabilities") {
+        return jsonResponse(BASE_CAPABILITIES);
+      }
+      if (path === "/api/collections") {
+        return jsonResponse(BASE_COLLECTIONS);
       }
       if (path === "/api/chat") {
         return jsonResponse({
@@ -193,7 +245,7 @@ describe("App", () => {
     });
 
     await renderApp();
-    const textbox = screen.getByRole("textbox");
+    const textbox = chatBox();
 
     await userEvent.type(textbox, "First line");
     await userEvent.keyboard("{Shift>}{Enter}{/Shift}Second line");
@@ -207,6 +259,12 @@ describe("App", () => {
     installFetchMock((path, init) => {
       if (path === "/api/config" && !init?.method) {
         return jsonResponse({ config: BASE_CONFIG });
+      }
+      if (path === "/api/capabilities") {
+        return jsonResponse(BASE_CAPABILITIES);
+      }
+      if (path === "/api/collections") {
+        return jsonResponse(BASE_COLLECTIONS);
       }
       if (path === "/api/chat") {
         return jsonResponse({
@@ -236,13 +294,16 @@ describe("App", () => {
             { kind: "pdf", label: "PDF", suffix: ".pdf", mime_type: "application/pdf" },
             { kind: "text", label: "Extracted text", suffix: ".txt", mime_type: "text/plain" },
           ],
+          external_links: { pdf_url: "https://example.org/paper.pdf", paper_url: "https://example.org/paper" },
+          has_local_artifacts: true,
+          artifact_status: "stored",
         });
       }
       throw new Error(`Unexpected request: ${path}`);
     });
 
     await renderApp();
-    await userEvent.type(screen.getByRole("textbox"), "Show me the paper.");
+    await userEvent.type(chatBox(), "Show me the paper.");
     await userEvent.click(screen.getByRole("button", { name: "Send" }));
     await userEvent.click(await screen.findByRole("button", { name: "Embodied AI for Contested Logistics Planning" }));
 
@@ -266,6 +327,12 @@ describe("App", () => {
     installFetchMock((path, init) => {
       if (path === "/api/config" && !init?.method) {
         return jsonResponse({ config: BASE_CONFIG });
+      }
+      if (path === "/api/capabilities") {
+        return jsonResponse(BASE_CAPABILITIES);
+      }
+      if (path === "/api/collections") {
+        return jsonResponse(BASE_COLLECTIONS);
       }
       if (path === "/api/chat") {
         return jsonResponse({
@@ -297,6 +364,9 @@ describe("App", () => {
             abstract: null,
           },
           artifacts: [],
+          external_links: { pdf_url: "https://example.org/no-artifacts.pdf", paper_url: "https://example.org/no-artifacts" },
+          has_local_artifacts: false,
+          artifact_status: "external_only",
         });
       }
       if (path === "/api/papers/paper%3Amissing-paper") {
@@ -306,11 +376,12 @@ describe("App", () => {
     });
 
     await renderApp();
-    await userEvent.type(screen.getByRole("textbox"), "Show related documents.");
+    await userEvent.type(chatBox(), "Show related documents.");
     await userEvent.click(screen.getByRole("button", { name: "Send" }));
 
     await userEvent.click(await screen.findByRole("button", { name: "Mission Assurance Without Stored Artifacts" }));
-    expect(await screen.findByText("No stored artifacts available for this paper yet.")).toBeInTheDocument();
+    expect(await screen.findByText("This paper has external links, but it has not been collected into local storage yet.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Collect Artifacts" })).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: "Unavailable Record" }));
     expect((await screen.findAllByText("paper_not_found")).length).toBeGreaterThanOrEqual(1);

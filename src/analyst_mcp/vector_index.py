@@ -93,11 +93,15 @@ class LocalChunkIndex:
         matches.sort(key=lambda item: item.score, reverse=True)
         return matches[:limit]
 
-    async def read_chunks(self) -> list[ChunkRecord]:
+    async def read_chunks(self, canonical_ids: Sequence[str] | None = None) -> list[ChunkRecord]:
+        requested = set(canonical_ids or [])
         rows: list[ChunkRecord] = []
         for line in self.path.read_text().splitlines():
             if line.strip():
-                rows.append(ChunkRecord.model_validate_json(line))
+                record = ChunkRecord.model_validate_json(line)
+                if requested and record.canonical_id not in requested:
+                    continue
+                rows.append(record)
         return rows
 
 
@@ -171,6 +175,27 @@ class PostgresVectorIndex:
                 """,
                 (Vector(list(query_embedding)), Vector(list(query_embedding)), limit),
             )
+            rows = await cursor.fetchall()
+        return [
+            ChunkRecord(
+                chunk_id=row["chunk_id"],
+                canonical_id=row["canonical_id"],
+                text=row["text"],
+                metadata=row["metadata"] or {},
+                score=float(row["score"]),
+            )
+            for row in rows
+        ]
+
+    async def read_chunks(self, canonical_ids: Sequence[str] | None = None) -> list[ChunkRecord]:
+        params: list[object] = []
+        statement = f"SELECT chunk_id, canonical_id, text, metadata, 0.0 AS score FROM {self.table_name}"
+        if canonical_ids:
+            statement += " WHERE canonical_id = ANY(%s)"
+            params.append(list(canonical_ids))
+        statement += " ORDER BY canonical_id, chunk_id"
+        async with await self._connect() as conn:
+            cursor = await conn.execute(statement, tuple(params))
             rows = await cursor.fetchall()
         return [
             ChunkRecord(

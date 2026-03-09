@@ -9,7 +9,7 @@ from litellm import acompletion
 
 from .config import ConfigStore, UIBackendConfig, UIBackendSettings
 from .mcp_client import MCPGateway
-from .models import ChatMessage, ChatResponse, ConnectionTestResult, PaperAttachment, ToolTrace
+from .models import ChatMessage, ChatResponse, CollectionListResponse, ConnectionTestResult, PaperAttachment, ToolTrace
 
 
 class UIBackendService:
@@ -45,8 +45,59 @@ class UIBackendService:
         message = response["choices"][0]["message"]["content"]
         return ConnectionTestResult(ok=True, detail="Connected to LiteLLM backend.", metadata={"sample": message})
 
+    async def get_capabilities(self) -> dict[str, Any]:
+        config = self.get_config()
+        async with httpx.AsyncClient(timeout=httpx.Timeout(config.mcp.timeout_seconds)) as client:
+            response = await client.get(
+                f"{config.mcp.base_url.rstrip('/')}/api/capabilities",
+                headers={"x-api-key": config.mcp.api_key},
+            )
+            response.raise_for_status()
+            return response.json()
+
+    async def get_collections(self) -> CollectionListResponse:
+        config = self.get_config()
+        async with httpx.AsyncClient(timeout=httpx.Timeout(config.mcp.timeout_seconds)) as client:
+            response = await client.get(
+                f"{config.mcp.base_url.rstrip('/')}/api/collections",
+                headers={"x-api-key": config.mcp.api_key},
+            )
+            response.raise_for_status()
+            return CollectionListResponse.model_validate(response.json())
+
+    async def create_collection(self, name: str, description: str | None = None) -> dict[str, Any]:
+        config = self.get_config()
+        async with httpx.AsyncClient(timeout=httpx.Timeout(config.mcp.timeout_seconds)) as client:
+            response = await client.post(
+                f"{config.mcp.base_url.rstrip('/')}/api/collections/{name}",
+                headers={"x-api-key": config.mcp.api_key},
+                json={"description": description, "default_sources": config.ui.default_sources},
+            )
+            response.raise_for_status()
+            return response.json()
+
     async def chat(self, messages: list[ChatMessage]) -> ChatResponse:
         config = self.get_config()
+        latest_user = next((message.content for message in reversed(messages) if message.role == "user"), "")
+        if self._needs_scope_clarification(latest_user):
+            collections = await self.get_collections()
+            available = ", ".join(collection.name for collection in collections.collections[:6]) or "none yet"
+            prompt = (
+                "Which sources should I use for this search? Choose one or more of: "
+                "arxiv, openalex, semantic_scholar, or one of your collections. "
+                f"Available collections: {available}."
+            )
+            return ChatResponse(assistant=ChatMessage(role="assistant", content=prompt))
+        if self._is_capability_question(latest_user) or self._is_collection_explanation_question(latest_user):
+            capabilities = await self.get_capabilities()
+            collections = await self.get_collections()
+            collection_names = ", ".join(collection.name for collection in collections.collections[:8]) or "none yet"
+            content = (
+                f"This MCP server can search {', '.join(capabilities.get('providers', []))}, create and inspect named collections, "
+                "download and index paper artifacts for grounded RAG, run recommendations, daily scans, and literature reviews. "
+                f"Collections are persistent named sets of papers you can reuse for RAG. Current collections: {collection_names}."
+            )
+            return ChatResponse(assistant=ChatMessage(role="assistant", content=content))
         gateway = MCPGateway(config.mcp)
         tools = await gateway.list_tools()
         tool_defs = [
@@ -65,7 +116,12 @@ class UIBackendService:
                 "role": "system",
                 "content": (
                     "You are a research analyst assistant operating through MCP tools. "
-                    "Prefer tool use for factual claims. When citing papers, mention titles directly."
+                    "Prefer tool use for factual claims. When citing papers, mention titles directly. "
+                    "Collections are persistent named paper sets that can be reused for RAG. "
+                    "If the user asks for top papers, reviews, recommendations, or broad searches without specifying sources or a collection, "
+                    "ask a short follow-up naming these options: arxiv, openalex, semantic_scholar, or a collection. "
+                    "If the user asks what the server can do or what a collection is, use the capabilities and collection tools. "
+                    "If a paper has no local artifacts, explain that it has not been collected yet and mention the external links or collect workflow."
                 ),
             }
         ]
@@ -152,6 +208,17 @@ class UIBackendService:
             response.raise_for_status()
             return response
 
+    async def download_paper(self, canonical_id: str, preferred_formats: list[str] | None = None) -> dict[str, Any]:
+        config = self.get_config()
+        async with httpx.AsyncClient(timeout=httpx.Timeout(config.mcp.timeout_seconds)) as client:
+            response = await client.post(
+                f"{config.mcp.base_url.rstrip('/')}/api/papers/{canonical_id}/download",
+                headers={"x-api-key": config.mcp.api_key},
+                json={"preferred_formats": preferred_formats or ["pdf"]},
+            )
+            response.raise_for_status()
+            return response.json()
+
     def _extract_attachments(self, payload: dict[str, Any]) -> list[PaperAttachment]:
         attachments: list[PaperAttachment] = []
 
@@ -172,7 +239,7 @@ class UIBackendService:
             value = payload.get(key)
             if isinstance(value, dict):
                 add_paper(value)
-        for key in ("papers", "results", "source_papers"):
+        for key in ("papers", "results", "source_papers", "sample_papers"):
             value = payload.get(key)
             if isinstance(value, list):
                 for item in value:
@@ -201,3 +268,23 @@ class UIBackendService:
         for attachment in attachments:
             deduped[attachment.canonical_id] = attachment
         return list(deduped.values())
+
+    def _needs_scope_clarification(self, content: str) -> bool:
+        lowered = content.lower()
+        if not lowered.strip():
+            return False
+        if self._contains_source_or_collection_scope(lowered):
+            return False
+        search_terms = ("top ", "find", "search", "papers on", "literature review", "recommend", "daily scan", "review ")
+        return any(term in lowered for term in search_terms)
+
+    def _contains_source_or_collection_scope(self, content: str) -> bool:
+        return any(token in content for token in ("arxiv", "openalex", "semantic scholar", "semantic_scholar", "collection"))
+
+    def _is_capability_question(self, content: str) -> bool:
+        lowered = content.lower()
+        return "what can" in lowered or "capabilities" in lowered or "what does the mcp server" in lowered
+
+    def _is_collection_explanation_question(self, content: str) -> bool:
+        lowered = content.lower()
+        return "what is a collection" in lowered or "what's a collection" in lowered

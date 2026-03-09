@@ -91,7 +91,9 @@ h2 {
 .topbar-actions,
 .button-row,
 .attachment-row,
-.meta-block {
+.meta-block,
+.chip-row,
+.scope-row {
   display: flex;
   gap: 0.7rem;
   flex-wrap: wrap;
@@ -154,6 +156,67 @@ h2 {
   min-height: 0;
   height: 100%;
   overflow: hidden;
+}
+
+.insight-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.9rem;
+  margin-bottom: 1rem;
+}
+
+.insight-card {
+  border: 1px solid rgba(19, 33, 43, 0.1);
+  border-radius: 20px;
+  background: rgba(255, 255, 255, 0.5);
+  padding: 0.9rem;
+  display: grid;
+  gap: 0.7rem;
+}
+
+.insight-text,
+.subtle {
+  color: #31424d;
+  line-height: 1.5;
+}
+
+.subtle {
+  font-size: 0.9rem;
+}
+
+.info-chip {
+  padding: 0.35rem 0.65rem;
+  border-radius: 999px;
+  background: rgba(19, 33, 43, 0.08);
+  font-size: 0.85rem;
+}
+
+.collection-form {
+  display: grid;
+  gap: 0.55rem;
+}
+
+.collection-list {
+  display: grid;
+  gap: 0.5rem;
+  max-height: 10rem;
+  overflow: auto;
+}
+
+.collection-item {
+  justify-content: space-between;
+  width: 100%;
+  border-radius: 18px;
+  display: flex;
+}
+
+.collection-item span {
+  color: #5d6a72;
+  font-size: 0.88rem;
+}
+
+.scope-row {
+  margin-bottom: 0.8rem;
 }
 
 .chat-log {
@@ -297,6 +360,10 @@ h2 {
   }
 
   .layout.with-panel {
+    grid-template-columns: 1fr;
+  }
+
+  .insight-grid {
     grid-template-columns: 1fr;
   }
 

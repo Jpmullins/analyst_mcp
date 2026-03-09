@@ -25,8 +25,9 @@ from pypdf import PdfReader
 from pypdf.errors import PdfReadError, PdfStreamError
 
 from .bulk_ingest import ArxivBulkIngester, OpenAlexBulkIngester
+from .collection_store import LocalCollectionStore, PostgresCollectionStore
 from .config import Settings
-from .models import ArtifactRecord, CapacityEstimate, ChunkRecord, CollectionResponse, DailyScanResponse, DownloadResult, GraphEdge, GraphLookupResponse, GraphNode, IngestStatus, JobRecord, LiteratureReviewResponse, PaperDetailResponse, PaperRecord, RagResponse, Recommendation, RecommendationResponse, SearchResponse
+from .models import ArtifactRecord, CapacityEstimate, CapabilityResponse, ChunkRecord, CollectionDetailResponse, CollectionMutationResponse, CollectionRecord, CollectionResponse, CollectionSummary, DailyScanResponse, DownloadResult, GraphEdge, GraphLookupResponse, GraphNode, IngestStatus, JobRecord, LiteratureReviewResponse, PaperDetailResponse, PaperRecord, RagResponse, Recommendation, RecommendationResponse, SearchResponse, StorageHealthResponse
 from .paper_store import LocalPaperStore, PostgresPaperStore
 from .providers import ArxivProvider, OpenAlexProvider, ProviderRegistry, SemanticScholarProvider
 from .vector_index import EmbeddingService, LocalChunkIndex, PostgresVectorIndex
@@ -489,12 +490,136 @@ class ArticleRepository:
         return json.loads(self.manifest_path.read_text() or "{}")
 
 
+class CollectionService:
+    def __init__(
+        self,
+        store: LocalCollectionStore | PostgresCollectionStore,
+        repository: LocalPaperStore | PostgresPaperStore,
+        chunk_index: LocalChunkIndex | PostgresVectorIndex,
+        downloads: "DownloadService",
+    ) -> None:
+        self.store = store
+        self.repository = repository
+        self.chunk_index = chunk_index
+        self.downloads = downloads
+
+    async def initialize(self) -> None:
+        await self.store.initialize()
+
+    async def list_collections(self) -> list[CollectionSummary]:
+        return [await self._summary(record) for record in await self.store.list_collections()]
+
+    async def create_collection(
+        self,
+        name: str,
+        description: str | None = None,
+        default_sources: Sequence[str] | None = None,
+    ) -> CollectionSummary:
+        record = await self.store.create_collection(name, description=description, default_sources=default_sources)
+        return await self._summary(record)
+
+    async def get_collection_detail(self, name: str) -> CollectionDetailResponse | None:
+        record = await self.store.get_collection(name)
+        if record is None:
+            return None
+        summary = await self._summary(record)
+        papers = await self._papers_for_ids(record.paper_ids)
+        return CollectionDetailResponse(collection=summary, papers=papers)
+
+    async def list_collection_paper_ids(self, names: Sequence[str]) -> set[str]:
+        paper_ids: set[str] = set()
+        for name in names:
+            record = await self.store.get_collection(name)
+            if record is not None:
+                paper_ids.update(record.paper_ids)
+        return paper_ids
+
+    async def add_papers(self, name: str, canonical_ids: Sequence[str]) -> CollectionMutationResponse:
+        record = await self.store.add_papers(name, canonical_ids)
+        return CollectionMutationResponse(collection=await self._summary(record), detail=f"Added {len(canonical_ids)} paper(s) to {name}.")
+
+    async def remove_papers(self, name: str, canonical_ids: Sequence[str]) -> CollectionMutationResponse:
+        record = await self.store.remove_papers(name, canonical_ids)
+        return CollectionMutationResponse(collection=await self._summary(record), detail=f"Removed {len(canonical_ids)} paper(s) from {name}.")
+
+    async def search_collection(self, name: str, query: str, limit: int = 10) -> CollectionDetailResponse | None:
+        record = await self.store.get_collection(name)
+        if record is None:
+            return None
+        papers = await self._papers_for_ids(record.paper_ids)
+        needle = query.lower().strip()
+        if needle:
+            papers = [
+                paper
+                for paper in papers
+                if needle in paper.title.lower()
+                or needle in (paper.abstract or "").lower()
+                or needle in (paper.doi or "").lower()
+                or needle in " ".join(topic.lower() for topic in paper.topics)
+            ]
+        summary = await self._summary(record)
+        return CollectionDetailResponse(collection=summary, papers=papers[:limit])
+
+    async def _summary(self, record: CollectionRecord) -> CollectionSummary:
+        papers = await self._papers_for_ids(record.paper_ids)
+        chunks = await self.chunk_index.read_chunks(record.paper_ids)
+        artifact_count = 0
+        for paper in papers:
+            artifact_count += len(await self.downloads.available_artifacts(paper))
+        return CollectionSummary(
+            name=record.name,
+            description=record.description,
+            default_sources=record.default_sources,
+            paper_count=len(record.paper_ids),
+            chunk_count=len(chunks),
+            artifact_count=artifact_count,
+            has_local_artifacts=artifact_count > 0,
+            created_at=record.created_at,
+            updated_at=record.updated_at,
+            sample_papers=papers[:5],
+        )
+
+    async def _papers_for_ids(self, paper_ids: Sequence[str]) -> list[PaperRecord]:
+        papers: list[PaperRecord] = []
+        for paper_id in paper_ids:
+            paper = await self.repository.get_paper(paper_id)
+            if paper is not None:
+                papers.append(paper)
+        papers.sort(
+            key=lambda paper: paper.published_at or paper.updated_at or datetime.min.replace(tzinfo=UTC),
+            reverse=True,
+        )
+        return papers
+
+
 class DownloadService:
     def __init__(self, settings: Settings, client: httpx.AsyncClient) -> None:
         self.settings = settings
         self.client = client
         backend = settings.storage_backend.lower()
         self.object_store = LocalObjectStore(settings.storage_root) if backend == "local" else S3ObjectStore(settings)
+
+    async def storage_health(self) -> StorageHealthResponse:
+        backend = self.settings.storage_backend.lower()
+        if backend == "local":
+            return StorageHealthResponse(
+                ok=True,
+                backend="local",
+                detail=f"Local storage root is {self.settings.storage_root}.",
+                sample_uri=str(self.settings.storage_root),
+            )
+        probe_name = f"healthchecks/{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}.txt"
+        payload = f"analyst-mcp storage probe {datetime.now(UTC).isoformat()}".encode("utf-8")
+        stored = await self.object_store.put_bytes(probe_name, payload)
+        exists = await self.object_store.exists(probe_name)
+        detail = f"S3 bucket {self.settings.s3_bucket} write/read probe {'passed' if exists else 'failed'}."
+        return StorageHealthResponse(
+            ok=exists,
+            backend="s3",
+            detail=detail,
+            bucket=self.settings.s3_bucket,
+            sample_uri=str(stored),
+        )
 
     async def download_paper(self, paper: PaperRecord, preferred_formats: Sequence[str]) -> DownloadResult:
         urls = self._candidate_urls(paper, preferred_formats)
@@ -631,6 +756,7 @@ class RagIndexService:
         embedder: EmbeddingService,
         chunk_index: LocalChunkIndex | PostgresVectorIndex,
         object_store: LocalObjectStore | S3ObjectStore,
+        collection_store: LocalCollectionStore | PostgresCollectionStore | None = None,
     ) -> None:
         self.settings = settings
         self.repository = repository
@@ -638,6 +764,7 @@ class RagIndexService:
         self.embedder = embedder
         self.chunk_index = chunk_index
         self.object_store = object_store
+        self.collection_store = collection_store
 
     async def initialize(self) -> None:
         await self.chunk_index.initialize()
@@ -723,16 +850,31 @@ class RagIndexService:
     async def query(self, question: str, collections: Sequence[str] | None = None, limit: int = 6) -> RagResponse:
         query_embedding = (await self.embedder.embed_texts([question]))[0]
         matches = await self.chunk_index.search(query_embedding, max(limit * 5, limit))
+        collection_names = [value.strip() for value in collections or [] if value.strip()]
         if collections:
-            requested = {value.strip() for value in collections if value.strip()}
-            matches = [
-                chunk
-                for chunk in matches
-                if requested.intersection(set(chunk.metadata.get("collections") or []))
-            ]
+            requested = set(collection_names)
+            requested_paper_ids: set[str] = set()
+            if self.collection_store is not None:
+                for name in requested:
+                    record = await self.collection_store.get_collection(name)
+                    if record is not None:
+                        requested_paper_ids.update(record.paper_ids)
+            if requested_paper_ids:
+                matches = [chunk for chunk in matches if chunk.canonical_id in requested_paper_ids]
+            else:
+                matches = [
+                    chunk
+                    for chunk in matches
+                    if requested.intersection(set(chunk.metadata.get("collections") or []))
+                ]
         current_date = datetime.now(self.settings.tzinfo).date().isoformat()
         answer = await self.llm.answer(question, matches[:limit], current_date)
-        return RagResponse(answer=answer, supporting_chunks=matches[:limit], current_date=current_date)
+        return RagResponse(
+            answer=answer,
+            supporting_chunks=matches[:limit],
+            current_date=current_date,
+            collections_used=collection_names,
+        )
 
 
 class RecommendationService:
@@ -895,6 +1037,7 @@ class AnalystService:
         self.settings.ensure_directories()
         self.client = httpx.AsyncClient(timeout=httpx.Timeout(settings.request_timeout_seconds), follow_redirects=True)
         self.repository = PostgresPaperStore(settings) if settings.postgres_dsn else LocalPaperStore(settings)
+        self.collection_store = PostgresCollectionStore(settings) if settings.postgres_dsn else LocalCollectionStore(settings)
         self.graph_store: GraphStore
         if settings.neo4j_uri and settings.neo4j_password:
             self.graph_store = Neo4jGraphStore(settings)
@@ -906,7 +1049,8 @@ class AnalystService:
         self.llm = LiteLLMService(settings)
         self.embedder = EmbeddingService(settings)
         self.chunk_index = PostgresVectorIndex(settings) if settings.postgres_dsn else LocalChunkIndex(settings)
-        self.rag = RagIndexService(settings, self.repository, self.llm, self.embedder, self.chunk_index, self.downloads.object_store)
+        self.collections = CollectionService(self.collection_store, self.repository, self.chunk_index, self.downloads)
+        self.rag = RagIndexService(settings, self.repository, self.llm, self.embedder, self.chunk_index, self.downloads.object_store, collection_store=self.collection_store)
         self.recommendations = RecommendationService(self.graph_store, self.repository)
         self.openalex_bulk = OpenAlexBulkIngester(settings, self.client, providers[1], self.repository, self.graph_store)
         self.arxiv_bulk = ArxivBulkIngester(settings, self.downloads.object_store)
@@ -914,6 +1058,7 @@ class AnalystService:
 
     async def initialize(self) -> None:
         await self.repository.initialize()
+        await self.collections.initialize()
         await self.rag.initialize()
 
     async def close(self) -> None:
@@ -960,11 +1105,14 @@ class AnalystService:
         date_to: str | None,
         limit: int,
         preferred_formats: Sequence[str],
+        collection_name: str | None = None,
     ) -> CollectionResponse:
         search = await self.search_literature(query=query, sources=sources, date_from=date_from, date_to=date_to, limit=limit)
         downloaded: list[DownloadResult] = []
         skipped_ids: list[str] = []
-        collection_name = self._query_collection_name(query)
+        collection_name = collection_name or self._query_collection_name(query)
+        await self.collections.create_collection(collection_name, description=f"Collected from query: {query}", default_sources=sources or [])
+        await self.collections.add_papers(collection_name, [paper.canonical_id for paper in search.results])
         for paper in search.results:
             try:
                 download = await self.downloads.download_paper(paper, preferred_formats)
@@ -989,6 +1137,69 @@ class AnalystService:
 
     async def rag_query(self, question: str, collections: Sequence[str] | None = None, limit: int = 6) -> RagResponse:
         return await self.rag.query(question, collections=collections, limit=limit)
+
+    async def list_collections(self) -> list[CollectionSummary]:
+        return await self.collections.list_collections()
+
+    async def create_collection(
+        self,
+        name: str,
+        description: str | None = None,
+        default_sources: Sequence[str] | None = None,
+    ) -> CollectionSummary:
+        return await self.collections.create_collection(name, description=description, default_sources=default_sources)
+
+    async def collection_detail(self, name: str) -> CollectionDetailResponse | None:
+        return await self.collections.get_collection_detail(name)
+
+    async def add_papers_to_collection(self, name: str, identifiers: Sequence[str], provider: str | None = None) -> CollectionMutationResponse:
+        canonical_ids: list[str] = []
+        for identifier in identifiers:
+            paper = await self.get_paper(identifier, provider=provider)
+            if paper is not None:
+                canonical_ids.append(paper.canonical_id)
+        if not canonical_ids:
+            raise ValueError("No papers could be resolved for collection membership.")
+        return await self.collections.add_papers(name, canonical_ids)
+
+    async def remove_papers_from_collection(self, name: str, identifiers: Sequence[str], provider: str | None = None) -> CollectionMutationResponse:
+        canonical_ids: list[str] = []
+        for identifier in identifiers:
+            paper = await self.get_paper(identifier, provider=provider)
+            canonical_ids.append(paper.canonical_id if paper is not None else identifier)
+        return await self.collections.remove_papers(name, canonical_ids)
+
+    async def list_collection_papers(self, name: str, limit: int = 50) -> CollectionDetailResponse | None:
+        detail = await self.collections.get_collection_detail(name)
+        if detail is None:
+            return None
+        detail.papers = detail.papers[:limit]
+        return detail
+
+    async def collection_search(self, name: str, query: str, limit: int = 10) -> CollectionDetailResponse | None:
+        return await self.collections.search_collection(name, query=query, limit=limit)
+
+    async def collect_collection_artifacts(self, name: str, preferred_formats: Sequence[str]) -> CollectionResponse:
+        detail = await self.collections.get_collection_detail(name)
+        if detail is None:
+            raise ValueError(f"Unknown collection: {name}")
+        downloaded: list[DownloadResult] = []
+        skipped_ids: list[str] = []
+        for paper in detail.papers:
+            try:
+                download = await self.downloads.download_paper(paper, preferred_formats)
+                download.collections = [name]
+            except Exception:
+                skipped_ids.append(paper.canonical_id)
+                continue
+            downloaded.append(await self.rag.index_download(download))
+        return CollectionResponse(
+            query=f"collection:{name}",
+            current_date=datetime.now(self.settings.tzinfo).date().isoformat(),
+            searched=len(detail.papers),
+            downloaded=downloaded,
+            skipped_ids=skipped_ids,
+        )
 
     async def list_papers(self, query: str | None = None, provider: str | None = None, limit: int = 20) -> list[PaperRecord]:
         return await self.repository.list_papers(query=query, provider=provider, limit=limit)
@@ -1028,6 +1239,13 @@ class AnalystService:
                 "source_urls": paper.source_urls,
             },
         )
+        detail.has_local_artifacts = bool(detail.artifacts)
+        if detail.artifacts:
+            detail.artifact_status = "stored"
+        elif paper.pdf_url or paper.source_urls:
+            detail.artifact_status = "external_only"
+        else:
+            detail.artifact_status = "none"
         if include_graph:
             detail.graph = await self.graph_lookup([paper.canonical_id], limit=graph_limit)
         return detail
@@ -1074,6 +1292,8 @@ class AnalystService:
         downloaded: list[DownloadResult] = []
         if collect:
             collection_name = self._query_collection_name(query)
+            await self.collections.create_collection(collection_name, description=f"Collected from review: {query}", default_sources=sources or [])
+            await self.collections.add_papers(collection_name, [paper.canonical_id for paper in search.results])
             for paper in search.results:
                 try:
                     download = await self.downloads.download_paper(paper, preferred_formats)
@@ -1116,6 +1336,45 @@ class AnalystService:
 
     async def fetch_arxiv_members(self, identifiers: Sequence[str], kind: str) -> list[str]:
         return await self.arxiv_bulk.fetch_members(identifiers=identifiers, kind=kind)
+
+    async def describe_capabilities(self) -> CapabilityResponse:
+        return CapabilityResponse(
+            service_name=self.settings.service_name,
+            current_date=datetime.now(self.settings.tzinfo).date().isoformat(),
+            providers=self.providers.provider_names(),
+            mcp_tools=[
+                "search_literature",
+                "collect_articles",
+                "get_paper",
+                "download_articles",
+                "list_paper_artifacts",
+                "list_collections",
+                "create_collection",
+                "get_collection",
+                "add_papers_to_collection",
+                "remove_papers_from_collection",
+                "list_collection_papers",
+                "collection_search",
+                "collect_collection_artifacts",
+                "graph_lookup",
+                "recommend_papers",
+                "rag_query",
+                "daily_scan_summary",
+                "literature_review",
+                "storage_health",
+            ],
+            workflows=[
+                "Search providers or a collection for top papers",
+                "Create named collections and reuse them for RAG",
+                "Explicitly collect/download PDFs and extracted text before grounded analysis",
+                "Open stored artifacts or fall back to external paper/source links",
+            ],
+            artifact_storage_backend=self.settings.storage_backend.lower(),
+            artifact_storage_detail=(await self.downloads.storage_health()).detail,
+        )
+
+    async def storage_health(self) -> StorageHealthResponse:
+        return await self.downloads.storage_health()
 
     def _query_collection_name(self, query: str) -> str:
         normalized = re.sub(r"[^a-z0-9]+", "-", query.lower()).strip("-")

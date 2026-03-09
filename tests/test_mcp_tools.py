@@ -11,8 +11,12 @@ from analyst_mcp.mcp_server import build_mcp_server
 from analyst_mcp.models import (
     ArtifactRecord,
     CapacityEstimate,
+    CapabilityResponse,
     ChunkRecord,
+    CollectionDetailResponse,
+    CollectionMutationResponse,
     CollectionResponse,
+    CollectionSummary,
     DailyScanResponse,
     DownloadResult,
     GraphEdge,
@@ -26,6 +30,7 @@ from analyst_mcp.models import (
     Recommendation,
     RecommendationResponse,
     SearchResponse,
+    StorageHealthResponse,
 )
 
 
@@ -144,6 +149,7 @@ class StubService:
         date_to: str | None,
         limit: int,
         preferred_formats: list[str],
+        collection_name: str | None = None,
     ) -> CollectionResponse:
         return CollectionResponse(
             query=query,
@@ -191,6 +197,7 @@ class StubService:
             answer="The indexed corpus indicates embodied AI planners improved contested logistics routing under disruption.",
             supporting_chunks=[self.chunk],
             current_date="2026-03-09",
+            collections_used=collections or [],
         )
 
     async def daily_scan_summary(
@@ -239,6 +246,68 @@ class StubService:
             supporting_chunks=[self.chunk],
         )
 
+    async def list_collections(self) -> list[CollectionSummary]:
+        return [
+            CollectionSummary(
+                name="mission-logistics",
+                description="Named test collection",
+                default_sources=["openalex"],
+                paper_count=1,
+                chunk_count=1,
+                artifact_count=1,
+                has_local_artifacts=True,
+                created_at=datetime(2026, 3, 8, tzinfo=UTC),
+                updated_at=datetime(2026, 3, 9, tzinfo=UTC),
+                sample_papers=[self.paper],
+            )
+        ]
+
+    async def create_collection(self, name: str, description: str | None = None, default_sources: list[str] | None = None) -> CollectionSummary:
+        return CollectionSummary(
+            name=name,
+            description=description,
+            default_sources=default_sources or [],
+            paper_count=0,
+            chunk_count=0,
+            artifact_count=0,
+            has_local_artifacts=False,
+            created_at=datetime(2026, 3, 9, tzinfo=UTC),
+            updated_at=datetime(2026, 3, 9, tzinfo=UTC),
+            sample_papers=[],
+        )
+
+    async def list_collection_papers(self, name: str, limit: int = 50) -> CollectionDetailResponse | None:
+        if name == "missing":
+            return None
+        return CollectionDetailResponse(collection=(await self.list_collections())[0], papers=[self.paper])
+
+    async def collection_search(self, name: str, query: str, limit: int = 10) -> CollectionDetailResponse | None:
+        return await self.list_collection_papers(name, limit=limit)
+
+    async def add_papers_to_collection(self, name: str, identifiers: list[str], provider: str | None = None) -> CollectionMutationResponse:
+        return CollectionMutationResponse(collection=(await self.list_collections())[0], detail=f"Added {len(identifiers)} paper(s) to {name}.")
+
+    async def remove_papers_from_collection(self, name: str, identifiers: list[str], provider: str | None = None) -> CollectionMutationResponse:
+        return CollectionMutationResponse(collection=(await self.list_collections())[0], detail=f"Removed {len(identifiers)} paper(s) from {name}.")
+
+    async def collect_collection_artifacts(self, name: str, preferred_formats: list[str]) -> CollectionResponse:
+        download = self.download.model_copy(update={"collections": [name]})
+        return CollectionResponse(query=f"collection:{name}", current_date="2026-03-09", searched=1, downloaded=[download], skipped_ids=[])
+
+    async def describe_capabilities(self) -> CapabilityResponse:
+        return CapabilityResponse(
+            service_name="analyst-mcp",
+            current_date="2026-03-09",
+            providers=["arxiv", "openalex", "semantic_scholar"],
+            mcp_tools=["search_literature", "list_collections", "rag_query"],
+            workflows=["Search providers", "Create named collections"],
+            artifact_storage_backend="local",
+            artifact_storage_detail="Local storage root is /tmp/articles.",
+        )
+
+    async def storage_health(self) -> StorageHealthResponse:
+        return StorageHealthResponse(ok=True, backend="local", detail="Local storage root is /tmp/articles.", sample_uri="/tmp/articles")
+
     async def bootstrap_openalex(self, max_files: int | None = None, updated_since: str | None = None) -> dict[str, object]:
         return {"provider": "openalex", "files_processed": 2, "updated_since": updated_since}
 
@@ -285,11 +354,20 @@ async def test_mcp_lists_all_expected_tools(tmp_path: Path, monkeypatch: pytest.
         "get_paper",
         "download_articles",
         "list_paper_artifacts",
+        "list_collections",
+        "create_collection",
+        "get_collection",
+        "add_papers_to_collection",
+        "remove_papers_from_collection",
+        "collection_search",
+        "collect_collection_artifacts",
         "graph_lookup",
         "recommend_papers",
         "rag_query",
         "daily_scan_summary",
         "literature_review",
+        "describe_capabilities",
+        "storage_health",
         "ingest_status",
         "bootstrap_preflight",
         "bootstrap_openalex_snapshot",
@@ -373,6 +451,30 @@ async def test_mcp_list_artifacts_and_graph_and_recommendation_tools(tmp_path: P
     assert artifacts[0]["mime_type"] == "application/pdf"
     assert graph["nodes"][0]["node_id"] == "paper:embodied-ai-2026"
     assert recs["recommendations"][0]["canonical_id"] == "paper:human-machine-teaming-2025"
+
+
+@pytest.mark.asyncio
+async def test_mcp_collection_and_capability_tools_return_collection_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    configure_test_env(monkeypatch, tmp_path)
+    mcp = build_mcp_server(StubService(Settings()))
+
+    collections = _tool_payload(await mcp.call_tool("list_collections", {}))
+    created = _tool_payload(await mcp.call_tool("create_collection", {"name": "analysis-set", "description": "Test set"}))
+    detail = _tool_payload(await mcp.call_tool("get_collection", {"name": "mission-logistics"}))
+    added = _tool_payload(await mcp.call_tool("add_papers_to_collection", {"name": "mission-logistics", "identifiers": ["paper:embodied-ai-2026"]}))
+    searched = _tool_payload(await mcp.call_tool("collection_search", {"name": "mission-logistics", "query": "embodied ai"}))
+    collected = _tool_payload(await mcp.call_tool("collect_collection_artifacts", {"name": "mission-logistics", "preferred_formats": ["pdf"]}))
+    capabilities = _tool_payload(await mcp.call_tool("describe_capabilities", {}))
+    storage = _tool_payload(await mcp.call_tool("storage_health", {}))
+
+    assert collections[0]["name"] == "mission-logistics"
+    assert created["name"] == "analysis-set"
+    assert detail["collection"]["paper_count"] == 1
+    assert added["detail"].startswith("Added 1")
+    assert searched["papers"][0]["canonical_id"] == "paper:embodied-ai-2026"
+    assert collected["downloaded"][0]["collections"] == ["mission-logistics"]
+    assert capabilities["artifact_storage_backend"] == "local"
+    assert storage["ok"] is True
 
 
 @pytest.mark.asyncio

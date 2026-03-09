@@ -159,6 +159,9 @@ async def test_collect_articles_searches_then_downloads(tmp_path: Path, monkeypa
     assert result.searched == 1
     assert len(result.downloaded) == 1
     assert result.skipped_ids == []
+    collections = await service.list_collections()
+    assert collections[0].paper_count == 1
+    assert collections[0].artifact_count >= 1
 
 
 @pytest.mark.asyncio
@@ -387,6 +390,61 @@ def test_api_paper_detail_and_artifact_stream(tmp_path: Path, monkeypatch: pytes
     assert pdf.headers["content-type"].startswith("application/pdf")
     assert pdf.content == b"%PDF-1.4 test pdf"
     assert text.text == "stored extracted text"
+    assert payload["has_local_artifacts"] is True
+    assert payload["artifact_status"] == "stored"
+
+
+def test_api_capabilities_and_collections(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANALYST_MCP_API_KEY", "secret")
+    configure_test_env(monkeypatch, tmp_path)
+    app = create_app()
+
+    with TestClient(app) as client:
+        asyncio.run(app.state.service.create_collection("mission-logistics", description="Named set", default_sources=["openalex"]))
+        asyncio.run(
+            app.state.service.repository.save_paper(
+                PaperRecord(
+                    canonical_id="paper:collection",
+                    provider="openalex",
+                    source_id="W500",
+                    title="Collection Paper",
+                    abstract="Collection-aware retrieval.",
+                )
+            )
+        )
+        asyncio.run(app.state.service.add_papers_to_collection("mission-logistics", ["paper:collection"]))
+
+        capabilities = client.get("/api/capabilities", headers={"x-api-key": "secret"})
+        collections = client.get("/api/collections", headers={"x-api-key": "secret"})
+        detail = client.get("/api/collections/mission-logistics", headers={"x-api-key": "secret"})
+
+    assert capabilities.status_code == 200
+    assert capabilities.json()["artifact_storage_backend"] == "local"
+    assert collections.status_code == 200
+    assert collections.json()["collections"][0]["name"] == "mission-logistics"
+    assert detail.status_code == 200
+    assert detail.json()["papers"][0]["canonical_id"] == "paper:collection"
+
+
+def test_api_create_collection_accepts_json_body(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANALYST_MCP_API_KEY", "secret")
+    configure_test_env(monkeypatch, tmp_path)
+    app = create_app()
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/collections/field-notes",
+            headers={"x-api-key": "secret"},
+            json={"description": "Operational reading set", "default_sources": ["openalex", "arxiv"]},
+        )
+        listing = client.get("/api/collections", headers={"x-api-key": "secret"})
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["name"] == "field-notes"
+    assert payload["default_sources"] == ["openalex", "arxiv"]
+    assert listing.status_code == 200
+    assert listing.json()["collections"][0]["name"] == "field-notes"
 
 
 @pytest.mark.asyncio

@@ -160,7 +160,7 @@ async def test_ui_backend_chat_handles_tool_loop_and_collects_attachments(tmp_pa
     monkeypatch.setattr("analyst_ui_backend.service.acompletion", fake_completion)
     service = UIBackendService(UIBackendSettings())
 
-    response = await service.chat([ChatMessage(role="user", content="Find recent embodied AI logistics work.")])
+    response = await service.chat([ChatMessage(role="user", content="Find recent embodied AI logistics work in openalex.")])
 
     assert response.assistant.content.startswith("I found one relevant paper")
     assert response.tool_traces[0].name == "search_literature"
@@ -193,7 +193,7 @@ async def test_ui_backend_chat_reports_invalid_tool_arguments_without_crashing(t
     monkeypatch.setattr("analyst_ui_backend.service.acompletion", fake_completion)
     service = UIBackendService(UIBackendSettings())
 
-    response = await service.chat([ChatMessage(role="user", content="Search for embodied AI.")])
+    response = await service.chat([ChatMessage(role="user", content="Search openalex for embodied AI.")])
 
     assert response.tool_traces[0].result["error"] == "invalid_tool_arguments"
     assert response.assistant.content.startswith("The tool arguments were invalid")
@@ -238,7 +238,7 @@ async def test_ui_backend_chat_reports_tool_failures_and_budget_exhaustion(tmp_p
     config.ui.max_tool_steps = 2
     service.save_config(config)
 
-    response = await service.chat([ChatMessage(role="user", content="Search for logistics resilience.")])
+    response = await service.chat([ChatMessage(role="user", content="Search openalex for logistics resilience.")])
 
     assert response.tool_traces[0].result["error"] == "tool_call_failed"
     assert response.assistant.content == "Tool budget exhausted before the model returned a final answer."
@@ -268,6 +268,35 @@ async def test_ui_backend_get_paper_detail_and_proxy_artifact(tmp_path: Path, mo
     assert detail["paper"]["title"] == "Embodied AI for Contested Logistics Planning"
     assert artifact.headers["content-type"] == "application/pdf"
     assert artifact.content.startswith(b"%PDF")
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_ui_backend_capabilities_collections_and_download_proxy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    configure_ui_env(monkeypatch, tmp_path)
+    service = UIBackendService(UIBackendSettings())
+    config = service.get_config()
+    config.mcp.base_url = "http://mcp.local"
+    config.mcp.api_key = "secret"
+    service.save_config(config)
+
+    respx.get("http://mcp.local/api/capabilities").mock(
+        return_value=httpx.Response(200, json={"service_name": "analyst-mcp", "providers": ["arxiv", "openalex"], "mcp_tools": ["search_literature"], "workflows": ["Search providers"], "artifact_storage_backend": "local", "artifact_storage_detail": "Local storage root is /tmp/articles.", "current_date": "2026-03-09"})
+    )
+    respx.get("http://mcp.local/api/collections").mock(
+        return_value=httpx.Response(200, json={"collections": [{"name": "mission-logistics", "paper_count": 2, "chunk_count": 4, "artifact_count": 1, "has_local_artifacts": True, "default_sources": ["openalex"]}]})
+    )
+    respx.post("http://mcp.local/api/papers/paper:embodied-ai-2026/download").mock(
+        return_value=httpx.Response(200, json={"downloads": [{"canonical_id": "paper:embodied-ai-2026"}]})
+    )
+
+    capabilities = await service.get_capabilities()
+    collections = await service.get_collections()
+    download = await service.download_paper("paper:embodied-ai-2026")
+
+    assert capabilities["service_name"] == "analyst-mcp"
+    assert collections.collections[0].name == "mission-logistics"
+    assert download["downloads"][0]["canonical_id"] == "paper:embodied-ai-2026"
 
 
 def test_ui_backend_api_routes_return_structured_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
