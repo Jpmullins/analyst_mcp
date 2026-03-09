@@ -1,2 +1,0 @@
-analyst_mcp
-analyst_ui_backend

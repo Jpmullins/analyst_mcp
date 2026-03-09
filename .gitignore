@@ -4,6 +4,11 @@ __pycache__/
 .mypy_cache/
 .venv/
 *.pyc
+*.egg-info/
+node_modules/
+dist/
+coverage/
+npm-debug.log*
 
 data/*
 !data/.gitkeep
