@@ -157,3 +157,59 @@ def fetch_arxiv_members(
             await service.close()
 
     asyncio.run(runner())
+
+
+@app.command("daily-scan")
+def daily_scan(
+    query: Annotated[str, typer.Argument(help="Topic or query to scan")],
+    sources: Annotated[str, typer.Option(help="Comma-separated provider names")] = "arxiv,openalex",
+    lookback_days: Annotated[int, typer.Option(help="How many days back to scan")] = 1,
+    limit: Annotated[int, typer.Option(help="Maximum papers to include")] = 10,
+) -> None:
+    """Summarize recent papers over a configurable lookback window."""
+
+    async def runner() -> None:
+        service = AnalystService(Settings())
+        try:
+            await service.initialize()
+            result = await service.daily_scan_summary(
+                query=query,
+                sources=[source.strip() for source in sources.split(",") if source.strip()],
+                lookback_days=lookback_days,
+                limit=limit,
+            )
+            typer.echo(result.model_dump_json(indent=2))
+        finally:
+            await service.close()
+
+    asyncio.run(runner())
+
+
+@app.command("literature-review")
+def literature_review(
+    query: Annotated[str, typer.Argument(help="Literature review topic or question")],
+    sources: Annotated[str, typer.Option(help="Comma-separated provider names")] = "arxiv,openalex",
+    date_from: Annotated[str | None, typer.Option(help="Inclusive YYYY-MM-DD lower bound")] = None,
+    date_to: Annotated[str | None, typer.Option(help="Inclusive YYYY-MM-DD upper bound")] = None,
+    limit: Annotated[int, typer.Option(help="Maximum papers to include")] = 10,
+    collect: Annotated[bool, typer.Option(help="Download and index papers before review")] = False,
+) -> None:
+    """Produce a structured literature review over the selected corpus."""
+
+    async def runner() -> None:
+        service = AnalystService(Settings())
+        try:
+            await service.initialize()
+            result = await service.literature_review(
+                query=query,
+                sources=[source.strip() for source in sources.split(",") if source.strip()],
+                date_from=date_from,
+                date_to=date_to,
+                limit=limit,
+                collect=collect,
+            )
+            typer.echo(result.model_dump_json(indent=2))
+        finally:
+            await service.close()
+
+    asyncio.run(runner())

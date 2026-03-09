@@ -10,7 +10,7 @@ from .services import AnalystService
 
 
 def build_mcp_server(service: AnalystService) -> FastMCP:
-    mcp = FastMCP("analyst-mcp")
+    mcp = FastMCP("analyst-mcp", host=service.settings.host, streamable_http_path="/")
 
     @mcp.tool(description="Search academic and research sources with date awareness and provider filters.")
     async def search_literature(
@@ -38,13 +38,17 @@ def build_mcp_server(service: AnalystService) -> FastMCP:
         identifier: Annotated[str, Field(description="Canonical paper id or provider-specific id")],
         provider: Annotated[str | None, Field(description="Optional provider hint")] = None,
         include_graph: Annotated[bool, Field(description="Include graph neighborhood in the response")] = False,
+        include_artifacts: Annotated[bool, Field(description="Include locally stored artifacts in the response")] = True,
     ) -> dict:
-        paper = await service.get_paper(identifier, provider=provider)
-        if paper is None:
+        detail = await service.paper_detail(identifier, provider=provider, include_graph=include_graph, graph_limit=40 if include_graph else 1)
+        if detail is None:
             return {"error": "paper_not_found", "identifier": identifier}
-        payload = {"paper": paper.model_dump(mode="json")}
-        if include_graph:
-            payload["graph"] = (await service.graph_lookup([paper.canonical_id])).model_dump(mode="json")
+        payload = {"paper": detail.paper.model_dump(mode="json")}
+        if include_artifacts:
+            payload["artifacts"] = [artifact.model_dump(mode="json") for artifact in detail.artifacts]
+            payload["external_links"] = detail.external_links
+        if include_graph and detail.graph is not None:
+            payload["graph"] = detail.graph.model_dump(mode="json")
         return payload
 
     @mcp.tool(description="Download articles to organized local or object storage and index them for RAG.")
@@ -54,6 +58,13 @@ def build_mcp_server(service: AnalystService) -> FastMCP:
     ) -> list[dict]:
         results = await service.download_articles(identifiers, preferred_formats)
         return [result.model_dump(mode="json") for result in results]
+
+    @mcp.tool(description="List locally stored artifacts for a paper.")
+    async def list_paper_artifacts(
+        identifier: Annotated[str, Field(description="Canonical paper id or provider-specific id")],
+        provider: Annotated[str | None, Field(description="Optional provider hint")] = None,
+    ) -> list[dict]:
+        return [artifact.model_dump(mode="json") for artifact in await service.list_artifacts(identifier, provider=provider)]
 
     @mcp.tool(description="Traverse the academic knowledge graph around one or more seed papers.")
     async def graph_lookup(
@@ -76,6 +87,41 @@ def build_mcp_server(service: AnalystService) -> FastMCP:
         limit: Annotated[int, Field(description="Maximum supporting chunks", ge=1, le=20)] = 6,
     ) -> dict:
         return (await service.rag_query(question, collections=collections, limit=limit)).model_dump(mode="json")
+
+    @mcp.tool(description="Scan recent papers over a lookback window and return a concise analyst summary.")
+    async def daily_scan_summary(
+        query: Annotated[str, Field(description="Topic or query to scan for")],
+        sources: Annotated[list[str] | None, Field(description="Subset of providers to search")] = None,
+        lookback_days: Annotated[int, Field(description="How many days back to scan", ge=1, le=30)] = 1,
+        limit: Annotated[int, Field(description="Maximum papers to include", ge=1, le=25)] = 10,
+    ) -> dict:
+        return (await service.daily_scan_summary(query, sources, lookback_days=lookback_days, limit=limit)).model_dump(mode="json")
+
+    @mcp.tool(description="Produce a structured literature review using search, recommendations, and optional grounded retrieval.")
+    async def literature_review(
+        query: Annotated[str, Field(description="Literature review topic or question")],
+        sources: Annotated[list[str] | None, Field(description="Subset of providers to search")] = None,
+        date_from: Annotated[str | None, Field(description="Inclusive YYYY-MM-DD lower bound")] = None,
+        date_to: Annotated[str | None, Field(description="Inclusive YYYY-MM-DD upper bound")] = None,
+        limit: Annotated[int, Field(description="Maximum papers to review", ge=1, le=25)] = 10,
+        include_recommendations: Annotated[bool, Field(description="Include graph-based recommendation expansion")] = True,
+        collect: Annotated[bool, Field(description="Download and index matched papers before review")] = False,
+        preferred_formats: Annotated[list[str], Field(description="Preferred artifact order when collect=true")] = ["pdf"],
+        rag_limit: Annotated[int, Field(description="Maximum supporting chunks when collect=true", ge=1, le=20)] = 6,
+    ) -> dict:
+        return (
+            await service.literature_review(
+                query=query,
+                sources=sources,
+                date_from=date_from,
+                date_to=date_to,
+                limit=limit,
+                include_recommendations=include_recommendations,
+                collect=collect,
+                preferred_formats=preferred_formats,
+                rag_limit=rag_limit,
+            )
+        ).model_dump(mode="json")
 
     @mcp.tool(description="Get ingestion status for a provider.")
     async def ingest_status(provider: Annotated[str, Field(description="Provider name")]) -> dict:
@@ -113,7 +159,7 @@ def build_mcp_server(service: AnalystService) -> FastMCP:
     def current_date() -> str:
         return f"{service.settings.timezone} {datetime.now(service.settings.tzinfo).date().isoformat()}"
 
-    @mcp.resource("paper://{canonical_id}", description="Normalized paper record by canonical id.")
+    @mcp.resource("paper://id/{canonical_id}", description="Normalized paper record by canonical id.")
     async def paper_resource(canonical_id: str) -> dict:
         paper = await service.get_paper(canonical_id)
         return {} if paper is None else paper.model_dump(mode="json")

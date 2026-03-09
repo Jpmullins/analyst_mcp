@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
 import re
+import tempfile
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -57,6 +59,7 @@ class EmbeddingService:
 class LocalChunkIndex:
     def __init__(self, settings: Settings) -> None:
         self.path = settings.index_root / "chunks.jsonl"
+        self._lock = asyncio.Lock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if not self.path.exists():
             self.path.write_text("")
@@ -65,16 +68,19 @@ class LocalChunkIndex:
         return None
 
     async def replace_chunks(self, canonical_id: str, chunks: Sequence[ChunkRecord], embeddings: Sequence[Sequence[float]]) -> None:
-        retained = [record for record in await self.read_chunks() if record.canonical_id != canonical_id]
-        payload = []
-        for chunk, embedding in zip(chunks, embeddings, strict=True):
-            data = chunk.model_dump(mode="json")
-            data["metadata"] = {**chunk.metadata, "embedding": list(embedding)}
-            payload.append(ChunkRecord.model_validate(data))
-        with self.path.open("w") as handle:
-            for record in [*retained, *payload]:
-                handle.write(record.model_dump_json())
-                handle.write("\n")
+        async with self._lock:
+            retained = [record for record in await self.read_chunks() if record.canonical_id != canonical_id]
+            payload = []
+            for chunk, embedding in zip(chunks, embeddings, strict=True):
+                data = chunk.model_dump(mode="json")
+                data["metadata"] = {**chunk.metadata, "embedding": list(embedding)}
+                payload.append(ChunkRecord.model_validate(data))
+            with tempfile.NamedTemporaryFile("w", delete=False, dir=self.path.parent) as handle:
+                for record in [*retained, *payload]:
+                    handle.write(record.model_dump_json())
+                    handle.write("\n")
+                temp_path = Path(handle.name)
+            temp_path.replace(self.path)
 
     async def search(self, query_embedding: Sequence[float], limit: int) -> list[ChunkRecord]:
         matches: list[ChunkRecord] = []

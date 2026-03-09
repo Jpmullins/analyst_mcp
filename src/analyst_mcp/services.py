@@ -6,6 +6,8 @@ import hashlib
 import json
 import math
 import mimetypes
+import os
+import re
 import shutil
 from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
@@ -24,7 +26,7 @@ from pypdf.errors import PdfReadError, PdfStreamError
 
 from .bulk_ingest import ArxivBulkIngester, OpenAlexBulkIngester
 from .config import Settings
-from .models import CapacityEstimate, ChunkRecord, CollectionResponse, DownloadResult, GraphEdge, GraphLookupResponse, GraphNode, IngestStatus, JobRecord, PaperRecord, RagResponse, Recommendation, RecommendationResponse, SearchResponse
+from .models import ArtifactRecord, CapacityEstimate, ChunkRecord, CollectionResponse, DailyScanResponse, DownloadResult, GraphEdge, GraphLookupResponse, GraphNode, IngestStatus, JobRecord, LiteratureReviewResponse, PaperDetailResponse, PaperRecord, RagResponse, Recommendation, RecommendationResponse, SearchResponse
 from .paper_store import LocalPaperStore, PostgresPaperStore
 from .providers import ArxivProvider, OpenAlexProvider, ProviderRegistry, SemanticScholarProvider
 from .vector_index import EmbeddingService, LocalChunkIndex, PostgresVectorIndex
@@ -162,9 +164,14 @@ class InMemoryGraphStore(GraphStore):
     def __init__(self) -> None:
         self.nodes: dict[str, PaperRecord] = {}
         self.edges: dict[str, set[tuple[str, str]]] = defaultdict(set)
+        self.source_to_canonical: dict[tuple[str, str], str] = {}
 
     async def upsert_paper(self, paper: PaperRecord) -> None:
+        placeholder = self._placeholder_node_id(paper.provider, paper.source_id)
+        if placeholder in self.edges and placeholder != paper.canonical_id:
+            self._move_node_edges(placeholder, paper.canonical_id)
         self.nodes[paper.canonical_id] = paper
+        self.source_to_canonical[(paper.provider, paper.source_id)] = paper.canonical_id
 
     async def add_related(self, paper: PaperRecord) -> None:
         for topic in paper.topics[:10]:
@@ -222,9 +229,26 @@ class InMemoryGraphStore(GraphStore):
 
     async def add_citation_edges(self, paper: PaperRecord, target_source_ids: Sequence[str], provider: str = "openalex") -> None:
         for target_source_id in target_source_ids:
-            target = f"{provider}:{target_source_id}"
+            target = self.source_to_canonical.get((provider, target_source_id)) or self._placeholder_node_id(provider, target_source_id)
             self.edges[paper.canonical_id].add((target, "CITES"))
             self.edges[target].add((paper.canonical_id, "CITED_BY"))
+
+    def _placeholder_node_id(self, provider: str, source_id: str) -> str:
+        return f"{provider}:{source_id}"
+
+    def _move_node_edges(self, old_node_id: str, new_node_id: str) -> None:
+        self.edges[new_node_id].update(self.edges.pop(old_node_id))
+        for source, relationships in list(self.edges.items()):
+            updated: set[tuple[str, str]] = set()
+            changed = False
+            for target, relation in relationships:
+                if target == old_node_id:
+                    updated.add((new_node_id, relation))
+                    changed = True
+                else:
+                    updated.add((target, relation))
+            if changed:
+                self.edges[source] = updated
 
 
 class Neo4jGraphStore(GraphStore):
@@ -385,7 +409,7 @@ class LiteLLMService:
 
     async def answer(self, question: str, chunks: Sequence[ChunkRecord], current_date: str) -> str:
         if not self.settings.litellm_chat_model or not self.settings.litellm_base_url:
-            raise RuntimeError("LiteLLM chat model is not configured.")
+            return self._fallback_answer(question, chunks, current_date)
         content = "\n\n".join(f"Chunk {idx + 1}: {chunk.text}" for idx, chunk in enumerate(chunks[:8]))
         response = await acompletion(
             model=self.settings.litellm_chat_model,
@@ -397,6 +421,47 @@ class LiteLLMService:
             ],
         )
         return response["choices"][0]["message"]["content"]
+
+    async def summarize_papers(self, prompt: str, papers: Sequence[PaperRecord], current_date: str) -> str:
+        if not papers:
+            return "No papers matched the request."
+        if not self.settings.litellm_chat_model or not self.settings.litellm_base_url:
+            return self._fallback_paper_summary(prompt, papers, current_date)
+        paper_context = "\n\n".join(
+            f"Paper {idx + 1}: {paper.title}\n"
+            f"Provider: {paper.provider}\n"
+            f"Published: {paper.published_at.date().isoformat() if paper.published_at else 'unknown'}\n"
+            f"Topics: {', '.join(paper.topics[:6]) or 'none'}\n"
+            f"Abstract: {(paper.abstract or 'No abstract available.')[:1200]}"
+            for idx, paper in enumerate(papers[:10])
+        )
+        response = await acompletion(
+            model=self.settings.litellm_chat_model,
+            base_url=self.settings.litellm_base_url,
+            api_key=self.settings.litellm_api_key.get_secret_value() if self.settings.litellm_api_key else None,
+            messages=[
+                {"role": "system", "content": f"You are a research analyst. Current date: {current_date}."},
+                {"role": "user", "content": f"{prompt}\n\nCorpus:\n{paper_context}"},
+            ],
+        )
+        return response["choices"][0]["message"]["content"]
+
+    def _fallback_answer(self, question: str, chunks: Sequence[ChunkRecord], current_date: str) -> str:
+        if not chunks:
+            return f"No indexed evidence was found for this question as of {current_date}."
+        excerpts = " ".join(chunk.text for chunk in chunks[:3])[:1200].strip()
+        return f"As of {current_date}, the indexed corpus suggests: {excerpts}"
+
+    def _fallback_paper_summary(self, prompt: str, papers: Sequence[PaperRecord], current_date: str) -> str:
+        topic_counts: Counter[str] = Counter()
+        for paper in papers:
+            topic_counts.update(topic for topic in paper.topics[:5] if topic)
+        top_topics = ", ".join(topic for topic, _ in topic_counts.most_common(5)) or "no dominant topics detected"
+        lead_titles = "; ".join(paper.title for paper in papers[:5])
+        return (
+            f"As of {current_date}, {len(papers)} papers were identified for '{prompt}'. "
+            f"Top themes: {top_topics}. Representative papers: {lead_titles}."
+        )
 
 
 class ArticleRepository:
@@ -561,7 +626,7 @@ class RagIndexService:
     def __init__(
         self,
         settings: Settings,
-        repository: ArticleRepository,
+        repository: ArticleRepository | LocalPaperStore | PostgresPaperStore | None,
         llm: LiteLLMService,
         embedder: EmbeddingService,
         chunk_index: LocalChunkIndex | PostgresVectorIndex,
@@ -610,6 +675,7 @@ class RagIndexService:
         return chunks
 
     async def index_download(self, result: DownloadResult) -> DownloadResult:
+        paper = None if self.repository is None else await self.repository.get_paper(result.canonical_id, provider=result.provider)
         if str(result.path).startswith("s3://"):
             relative_path = self._relative_storage_path(result.path)
             suffix = Path(relative_path).suffix
@@ -623,6 +689,26 @@ class RagIndexService:
             extracted_path = file_path.with_suffix(".txt")
             extracted_path.write_text(text)
         chunks = self.chunk_text(result.canonical_id, text)
+        for chunk in chunks:
+            chunk.metadata.update(
+                {
+                    "provider": result.provider,
+                    "collections": sorted(
+                        {
+                            result.provider,
+                            result.canonical_id,
+                            *(result.collections or []),
+                        }
+                    ),
+                }
+            )
+            if paper is not None:
+                chunk.metadata.update(
+                    {
+                        "source_id": paper.source_id,
+                        "title": paper.title,
+                    }
+                )
         embeddings = await self.embedder.embed_texts([chunk.text for chunk in chunks])
         await self.chunk_index.replace_chunks(result.canonical_id, chunks, embeddings)
         result.extracted_text_path = str(extracted_path)
@@ -636,7 +722,14 @@ class RagIndexService:
 
     async def query(self, question: str, collections: Sequence[str] | None = None, limit: int = 6) -> RagResponse:
         query_embedding = (await self.embedder.embed_texts([question]))[0]
-        matches = await self.chunk_index.search(query_embedding, limit)
+        matches = await self.chunk_index.search(query_embedding, max(limit * 5, limit))
+        if collections:
+            requested = {value.strip() for value in collections if value.strip()}
+            matches = [
+                chunk
+                for chunk in matches
+                if requested.intersection(set(chunk.metadata.get("collections") or []))
+            ]
         current_date = datetime.now(self.settings.tzinfo).date().isoformat()
         answer = await self.llm.answer(question, matches[:limit], current_date)
         return RagResponse(answer=answer, supporting_chunks=matches[:limit], current_date=current_date)
@@ -677,10 +770,14 @@ class IngestionService:
     def capacity_estimate(self, projected_bytes: int, projected_memory_gb: int) -> CapacityEstimate:
         usage = shutil.disk_usage(self.settings.data_dir)
         required_bytes = math.ceil(projected_bytes * self.settings.bootstrap_disk_multiplier)
-        allowed = usage.free >= required_bytes and projected_memory_gb >= self.settings.bootstrap_memory_floor_gb
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        page_count = os.sysconf("SC_PHYS_PAGES")
+        host_memory_gb = math.floor((page_size * page_count) / (1024**3))
+        memory_required_gb = max(projected_memory_gb, self.settings.bootstrap_memory_floor_gb)
+        allowed = usage.free >= required_bytes and host_memory_gb >= memory_required_gb
         detail = (
             f"free={usage.free} required={required_bytes} projected_memory_gb={projected_memory_gb} "
-            f"floor={self.settings.bootstrap_memory_floor_gb}"
+            f"floor={self.settings.bootstrap_memory_floor_gb} host_memory_gb={host_memory_gb}"
         )
         return CapacityEstimate(
             projected_bytes=projected_bytes,
@@ -867,9 +964,11 @@ class AnalystService:
         search = await self.search_literature(query=query, sources=sources, date_from=date_from, date_to=date_to, limit=limit)
         downloaded: list[DownloadResult] = []
         skipped_ids: list[str] = []
+        collection_name = self._query_collection_name(query)
         for paper in search.results:
             try:
                 download = await self.downloads.download_paper(paper, preferred_formats)
+                download.collections = [collection_name]
             except Exception:
                 skipped_ids.append(paper.canonical_id)
                 continue
@@ -894,6 +993,121 @@ class AnalystService:
     async def list_papers(self, query: str | None = None, provider: str | None = None, limit: int = 20) -> list[PaperRecord]:
         return await self.repository.list_papers(query=query, provider=provider, limit=limit)
 
+    async def list_artifacts(self, identifier: str, provider: str | None = None) -> list[ArtifactRecord]:
+        paper = await self.get_paper(identifier, provider=provider)
+        if paper is None:
+            return []
+        artifacts = await self.downloads.available_artifacts(paper)
+        return [
+            ArtifactRecord(
+                kind=artifact["kind"],
+                label=artifact["label"],
+                suffix=artifact["suffix"],
+                path=artifact["path"],
+                mime_type=artifact["mime_type"],
+            )
+            for artifact in artifacts
+        ]
+
+    async def paper_detail(
+        self,
+        identifier: str,
+        provider: str | None = None,
+        include_graph: bool = True,
+        graph_limit: int = 40,
+    ) -> PaperDetailResponse | None:
+        paper = await self.get_paper(identifier, provider=provider)
+        if paper is None:
+            return None
+        detail = PaperDetailResponse(
+            paper=paper,
+            artifacts=await self.list_artifacts(paper.canonical_id),
+            external_links={
+                "paper_url": paper.url,
+                "pdf_url": paper.pdf_url,
+                "source_urls": paper.source_urls,
+            },
+        )
+        if include_graph:
+            detail.graph = await self.graph_lookup([paper.canonical_id], limit=graph_limit)
+        return detail
+
+    async def daily_scan_summary(
+        self,
+        query: str,
+        sources: list[str] | None,
+        lookback_days: int = 1,
+        limit: int = 10,
+    ) -> DailyScanResponse:
+        current_date = datetime.now(self.settings.tzinfo).date()
+        date_from = (current_date - timedelta(days=max(1, lookback_days))).isoformat()
+        search = await self.search_literature(
+            query=query,
+            sources=sources,
+            date_from=date_from,
+            date_to=current_date.isoformat(),
+            limit=limit,
+        )
+        summary = await self.llm.summarize_papers(f"Summarize the daily scan for: {query}", search.results, search.current_date)
+        return DailyScanResponse(
+            query=query,
+            current_date=search.current_date,
+            lookback_days=lookback_days,
+            sources_used=search.sources_used,
+            summary=summary,
+            papers=search.results,
+        )
+
+    async def literature_review(
+        self,
+        query: str,
+        sources: list[str] | None,
+        date_from: str | None,
+        date_to: str | None,
+        limit: int,
+        include_recommendations: bool = True,
+        collect: bool = False,
+        preferred_formats: Sequence[str] = ("pdf",),
+        rag_limit: int = 6,
+    ) -> LiteratureReviewResponse:
+        search = await self.search_literature(query=query, sources=sources, date_from=date_from, date_to=date_to, limit=limit)
+        downloaded: list[DownloadResult] = []
+        if collect:
+            collection_name = self._query_collection_name(query)
+            for paper in search.results:
+                try:
+                    download = await self.downloads.download_paper(paper, preferred_formats)
+                    download.collections = [collection_name]
+                except Exception:
+                    continue
+                downloaded.append(await self.rag.index_download(download))
+        recommendations = await self.recommend(
+            [paper.canonical_id for paper in search.results[: min(5, len(search.results))]],
+            limit=min(10, limit),
+        ) if include_recommendations and search.results else RecommendationResponse(recommendations=[], strategy="graph-plus-citation")
+        supporting_chunks: list[ChunkRecord] = []
+        if collect:
+            rag = await self.rag_query(
+                f"Summarize the current literature relevant to: {query}",
+                collections=[self._query_collection_name(query)],
+                limit=rag_limit,
+            )
+            supporting_chunks = rag.supporting_chunks
+        summary = await self.llm.summarize_papers(
+            f"Write a concise literature review for: {query}",
+            search.results,
+            search.current_date,
+        )
+        return LiteratureReviewResponse(
+            query=query,
+            current_date=search.current_date,
+            summary=summary,
+            key_points=self._key_points_from_papers(search.results, recommendations.recommendations),
+            papers=search.results,
+            recommendations=recommendations.recommendations,
+            supporting_chunks=supporting_chunks,
+        )
+
     async def bootstrap_openalex(self, max_files: int | None = None, updated_since: str | None = None) -> dict[str, Any]:
         return await self.openalex_bulk.bootstrap(max_files=max_files, updated_since=updated_since)
 
@@ -902,3 +1116,20 @@ class AnalystService:
 
     async def fetch_arxiv_members(self, identifiers: Sequence[str], kind: str) -> list[str]:
         return await self.arxiv_bulk.fetch_members(identifiers=identifiers, kind=kind)
+
+    def _query_collection_name(self, query: str) -> str:
+        normalized = re.sub(r"[^a-z0-9]+", "-", query.lower()).strip("-")
+        return f"query:{normalized or hashlib.sha1(query.encode('utf-8')).hexdigest()[:8]}"
+
+    def _key_points_from_papers(self, papers: Sequence[PaperRecord], recommendations: Sequence[Recommendation]) -> list[str]:
+        topic_counts: Counter[str] = Counter()
+        for paper in papers:
+            topic_counts.update(topic for topic in paper.topics[:5] if topic)
+        points: list[str] = []
+        if papers:
+            points.append(f"Review covers {len(papers)} papers across {', '.join(sorted({paper.provider for paper in papers}))}.")
+        if topic_counts:
+            points.append(f"Dominant topics: {', '.join(topic for topic, _ in topic_counts.most_common(5))}.")
+        if recommendations:
+            points.append(f"Recommendation expansion identified {len(recommendations)} related papers.")
+        return points

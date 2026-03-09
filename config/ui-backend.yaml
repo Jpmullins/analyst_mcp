@@ -1,0 +1,18 @@
+mcp:
+  base_url: http://localhost:8000
+  mcp_path: /mcp
+  api_key: change-me
+  timeout_seconds: 60.0
+
+llm:
+  base_url: http://localhost:4000
+  model: gpt-4o-mini
+  api_key: null
+  temperature: 0.2
+
+ui:
+  max_tool_steps: 6
+  default_sources:
+    - arxiv
+    - openalex
+  default_lookback_days: 1

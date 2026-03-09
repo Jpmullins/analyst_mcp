@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Sequence
@@ -17,6 +19,7 @@ from .models import PaperRecord
 class LocalPaperStore:
     def __init__(self, settings: Settings) -> None:
         self.path = settings.index_root / "papers.json"
+        self._lock = asyncio.Lock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if not self.path.exists():
             self.path.write_text("{}")
@@ -25,15 +28,17 @@ class LocalPaperStore:
         return None
 
     async def save_paper(self, paper: PaperRecord) -> None:
-        manifest = self._load_manifest()
-        manifest[paper.canonical_id] = paper.model_dump(mode="json")
-        self.path.write_text(json.dumps(manifest, indent=2, sort_keys=True))
+        async with self._lock:
+            manifest = self._load_manifest()
+            manifest[paper.canonical_id] = paper.model_dump(mode="json")
+            self._write_manifest(manifest)
 
     async def save_papers(self, papers: Sequence[PaperRecord]) -> None:
-        manifest = self._load_manifest()
-        for paper in papers:
-            manifest[paper.canonical_id] = paper.model_dump(mode="json")
-        self.path.write_text(json.dumps(manifest, indent=2, sort_keys=True))
+        async with self._lock:
+            manifest = self._load_manifest()
+            for paper in papers:
+                manifest[paper.canonical_id] = paper.model_dump(mode="json")
+            self._write_manifest(manifest)
 
     async def get_paper(self, identifier: str, provider: str | None = None) -> PaperRecord | None:
         manifest = self._load_manifest()
@@ -69,6 +74,13 @@ class LocalPaperStore:
 
     def _load_manifest(self) -> dict[str, Any]:
         return json.loads(self.path.read_text() or "{}")
+
+    def _write_manifest(self, manifest: dict[str, Any]) -> None:
+        payload = json.dumps(manifest, indent=2, sort_keys=True)
+        with tempfile.NamedTemporaryFile("w", delete=False, dir=self.path.parent) as handle:
+            handle.write(payload)
+            temp_path = Path(handle.name)
+        temp_path.replace(self.path)
 
 
 class PostgresPaperStore:

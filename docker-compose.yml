@@ -19,6 +19,39 @@ services:
       minio:
         condition: service_healthy
 
+  ui-backend:
+    build:
+      context: .
+      dockerfile: apps/ui-backend/Dockerfile
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      ANALYST_UI_CONFIG_PATH: /app/config/ui-backend.yaml
+      ANALYST_UI_MCP_BASE_URL: http://api:8000
+      ANALYST_UI_MCP_PATH: /mcp
+      ANALYST_UI_MCP_API_KEY: ${ANALYST_MCP_API_KEY:-change-me}
+      ANALYST_UI_LLM_BASE_URL: ${ANALYST_MCP_LITELLM_BASE_URL:-http://localhost:4000}
+      ANALYST_UI_LLM_MODEL: ${ANALYST_MCP_LITELLM_CHAT_MODEL:-gpt-4o-mini}
+      ANALYST_UI_LLM_API_KEY: ${ANALYST_MCP_LITELLM_API_KEY:-}
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./config:/app/config
+    depends_on:
+      api:
+        condition: service_started
+
+  ui-web:
+    build:
+      context: .
+      dockerfile: apps/ui-web/Dockerfile
+    ports:
+      - "3000:80"
+    depends_on:
+      ui-backend:
+        condition: service_started
+
   scheduler:
     build: .
     env_file:

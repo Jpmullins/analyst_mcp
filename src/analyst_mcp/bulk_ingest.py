@@ -101,7 +101,7 @@ class OpenAlexBulkIngester:
     def _include_entry(self, url: str, updated_since: str | None) -> bool:
         if not updated_since:
             return True
-        match = re.search(r"updated_date=(\\d{4}-\\d{2}-\\d{2})", url)
+        match = re.search(r"updated_date=(\d{4}-\d{2}-\d{2})", url)
         if match is None:
             return True
         return match.group(1) >= updated_since
@@ -243,4 +243,4 @@ class ArxivBulkIngester:
     @staticmethod
     def _normalize_identifier(value: str) -> str:
         cleaned = value.replace("arXiv:", "").replace("/", "")
-        return re.sub(r"v\\d+$", "", cleaned)
+        return re.sub(r"v\d+$", "", cleaned)

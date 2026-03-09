@@ -21,6 +21,7 @@ dependencies = [
   "pydantic-settings>=2.13.1",
   "pypdf>=6.7.5",
   "python-multipart>=0.0.22",
+  "pyyaml>=6.0.2",
   "redis>=7.3.0",
   "sqlalchemy>=2.0.48",
   "tenacity>=8.2.3",
@@ -37,15 +38,13 @@ dev = [
 
 [project.scripts]
 analyst-mcp = "analyst_mcp.cli:app"
+analyst-ui-backend = "analyst_ui_backend.cli:app"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
-[tool.setuptools.package-data]
-analyst_mcp = ["static/*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

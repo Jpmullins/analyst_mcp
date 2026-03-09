@@ -52,6 +52,7 @@ class DownloadResult(BaseModel):
     mime_type: str | None = None
     bytes_written: int
     extracted_text_path: str | None = None
+    collections: list[str] = Field(default_factory=list)
 
 
 class CollectionResponse(BaseModel):
@@ -107,6 +108,40 @@ class RagResponse(BaseModel):
     answer: str
     supporting_chunks: list[ChunkRecord]
     current_date: str
+
+
+class ArtifactRecord(BaseModel):
+    kind: str
+    label: str
+    suffix: str
+    path: str
+    mime_type: str
+
+
+class PaperDetailResponse(BaseModel):
+    paper: PaperRecord
+    artifacts: list[ArtifactRecord] = Field(default_factory=list)
+    external_links: dict[str, Any] = Field(default_factory=dict)
+    graph: GraphLookupResponse | None = None
+
+
+class DailyScanResponse(BaseModel):
+    query: str
+    current_date: str
+    lookback_days: int
+    sources_used: list[str]
+    summary: str
+    papers: list[PaperRecord] = Field(default_factory=list)
+
+
+class LiteratureReviewResponse(BaseModel):
+    query: str
+    current_date: str
+    summary: str
+    key_points: list[str] = Field(default_factory=list)
+    papers: list[PaperRecord] = Field(default_factory=list)
+    recommendations: list[Recommendation] = Field(default_factory=list)
+    supporting_chunks: list[ChunkRecord] = Field(default_factory=list)
 
 
 class IngestStatus(BaseModel):

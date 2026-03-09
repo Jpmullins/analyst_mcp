@@ -354,9 +354,14 @@ class ProviderRegistry:
 
     async def search_all(self, query: str, limit: int, sources: list[str] | None = None, date_from: str | None = None, date_to: str | None = None) -> list[PaperRecord]:
         selected = [self.providers[name] for name in (sources or list(self.providers.keys())) if name in self.providers]
-        batches = await asyncio.gather(*(provider.search(query, limit, date_from=date_from, date_to=date_to) for provider in selected))
+        batches = await asyncio.gather(
+            *(provider.search(query, limit, date_from=date_from, date_to=date_to) for provider in selected),
+            return_exceptions=True,
+        )
         deduped: dict[str, PaperRecord] = {}
         for batch in batches:
+            if isinstance(batch, Exception):
+                continue
             for record in batch:
                 current = deduped.get(record.canonical_id)
                 if current is None or (record.citation_count or 0) > (current.citation_count or 0):
@@ -365,9 +370,15 @@ class ProviderRegistry:
 
     async def get_paper(self, identifier: str, provider_name: str | None = None) -> PaperRecord | None:
         if provider_name and provider_name in self.providers:
-            return await self.providers[provider_name].get_paper(identifier)
+            try:
+                return await self.providers[provider_name].get_paper(identifier)
+            except Exception:
+                return None
         for provider in self.providers.values():
-            paper = await provider.get_paper(identifier)
+            try:
+                paper = await provider.get_paper(identifier)
+            except Exception:
+                continue
             if paper is not None:
                 return paper
         return None

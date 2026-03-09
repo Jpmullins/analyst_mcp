@@ -17,4 +17,11 @@ src/analyst_mcp.egg-info/dependency_links.txt
 src/analyst_mcp.egg-info/entry_points.txt
 src/analyst_mcp.egg-info/requires.txt
 src/analyst_mcp.egg-info/top_level.txt
+src/analyst_ui_backend/__init__.py
+src/analyst_ui_backend/api.py
+src/analyst_ui_backend/cli.py
+src/analyst_ui_backend/config.py
+src/analyst_ui_backend/mcp_client.py
+src/analyst_ui_backend/models.py
+src/analyst_ui_backend/service.py
 tests/test_services.py

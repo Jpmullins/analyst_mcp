@@ -1,2 +1,3 @@
 [console_scripts]
 analyst-mcp = analyst_mcp.cli:app
+analyst-ui-backend = analyst_ui_backend.cli:app
